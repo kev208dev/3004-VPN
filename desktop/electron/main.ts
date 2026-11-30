@@ -503,7 +503,7 @@ function broadcastState(): void {
 }
 
 const MAC_HELPER_PATH = '/usr/local/libexec/vpn3004-helper';
-const MAC_HELPER_VERSION = 'v4';
+const MAC_HELPER_VERSION = 'v5';
 const MAC_WARP_CLI = '/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli';
 const WIN_WARP_CLI = path.join(
   process.env['ProgramFiles'] || 'C:\\Program Files',
@@ -744,13 +744,26 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '  cur="$(networksetup -getdnsservers Wi-Fi 2>/dev/null || true)"',
     '  if echo "$cur" | grep -qi "aren\'t any"; then',
     '    echo "Empty" > "$DNS_BAK"',
-    '  elif [ "$cur" = "$(printf "1.1.1.1\\n8.8.8.8")" ]; then',
+    '  elif echo "$cur" | grep -qE "^(1\\.1\\.1\\.1|8\\.8\\.8\\.8|9\\.9\\.9\\.9)$"; then',
     '    echo "Empty" > "$DNS_BAK"',
     '  elif [ -n "$cur" ]; then',
     '    echo "$cur" | tr "\\n" " " > "$DNS_BAK"',
     '  else',
     '    echo "Empty" > "$DNS_BAK"',
     '  fi',
+    '}',
+    '',
+    'reset_wifi_dns_for_handshake() {',
+    '  target="Empty"',
+    '  if [ -f "$DNS_BAK" ]; then',
+    '    saved="$(cat "$DNS_BAK" 2>/dev/null || true)"',
+    '    if [ -n "$saved" ]; then target="$saved"; fi',
+    '  fi',
+    '  # shellcheck disable=SC2086',
+    '  networksetup -setdnsservers Wi-Fi $target >/dev/null 2>&1 || true',
+    '  networksetup -setsearchdomains Wi-Fi Empty >/dev/null 2>&1 || true',
+    '  flush_dns',
+    '  sleep 0.35',
     '}',
     '',
     'restore_wifi_dns() {',
@@ -819,7 +832,12 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '  fi',
     '  mv "$TMP_BUILD" "$CONF"',
     '  chmod 600 "$CONF"',
-    '  wg-quick up "$CONF"',
+    '  if ! wg-quick up "$CONF"; then',
+    '    cleanup_stale_routes',
+    '    restore_wifi_dns',
+    '    flush_dns',
+    '    exit 1',
+    '  fi',
     '  if [ -n "$WANT_DNS" ]; then',
     '    # shellcheck disable=SC2086',
     '    networksetup -setdnsservers Wi-Fi $WANT_DNS >/dev/null 2>&1 || true',
@@ -837,12 +855,13 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '    ;;',
     '  up)',
     '    acquire_lock',
+    '    backup_wifi_dns',
     '    if [ -f "$CONF" ]; then',
     '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
-    '      sleep 0.5',
+    '      sleep 0.4',
     '    fi',
     '    cleanup_stale_routes',
-    '    backup_wifi_dns',
+    '    reset_wifi_dns_for_handshake',
     '    RAW_TMP="/usr/local/etc/wireguard/wg3004.raw"',
     '    cat > "$RAW_TMP"',
     '    chmod 600 "$RAW_TMP"',
@@ -859,12 +878,13 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '    CACHED_TMP="/usr/local/etc/wireguard/wg3004.cached.tmp"',
     '    cp "$SRC_CONF" "$CACHED_TMP"',
     '    chmod 600 "$CACHED_TMP"',
+    '    backup_wifi_dns',
     '    if [ -f "$CONF" ]; then',
     '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
     '      sleep 0.4',
     '    fi',
     '    cleanup_stale_routes',
-    '    backup_wifi_dns',
+    '    reset_wifi_dns_for_handshake',
     '    prepare_and_up "$CACHED_TMP"',
     '    rm -f "$CACHED_TMP"',
     '    awk -F= \'/^[[:space:]]*Address[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, "/"); print a[1]; exit}\' "$CONF"',
@@ -1307,11 +1327,36 @@ app.on('before-quit', () => {
   stopOnboardingRelay();
 });
 
-app.whenReady().then(() => {
+async function adoptExistingTunnelOnBoot(): Promise<void> {
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync('/sbin/ifconfig', [], { timeout: 2500 });
+      const blocks = stdout.split(/\n(?=[a-zA-Z0-9]+: flags=)/);
+      for (const block of blocks) {
+        if (!/^utun\d+:/.test(block)) continue;
+        const m = block.match(/\binet (10\.77\.0\.\d+)\b/);
+        if (m) {
+          state.connected = true;
+          state.connecting = false;
+          state.assignedIp = m[1];
+          state.nodeName = '대한민국 · 3004 본사';
+          state.connectedAt = Date.now();
+          startStatsPolling();
+          return;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+app.whenReady().then(async () => {
   const initialSettings = loadSettings();
   void configureStartupLaunch(initialSettings.launchAtStartup);
+  await adoptExistingTunnelOnBoot();
 
-  tray = new Tray(getTrayIcon(false));
+  tray = new Tray(getTrayIcon(state.connected));
   tray.on('click', () => showMainWindow());
   updateTrayMenu();
   createWindow();

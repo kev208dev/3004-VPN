@@ -239,7 +239,7 @@ export const App: React.FC = () => {
   const [busyDeviceId, setBusyDeviceId] = useState<number | null>(null);
   const [updateState, setUpdateState] = useState<AppUpdateState>({
     status: 'idle',
-    currentVersion: '1.5.6',
+    currentVersion: '1.5.7',
     availableVersion: null,
     progress: 0,
     message: null,
