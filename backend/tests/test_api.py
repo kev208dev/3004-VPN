@@ -127,7 +127,13 @@ class TestControlPlaneAPI(unittest.TestCase):
             )
             self.assertEqual(prom.status_code, 200)
             self.assertEqual(prom.json()["role"], "admin")
-            self.assertEqual(client.get("/api/v1/admin/overview", headers=user_hdr).status_code, 200)
+            ov_res = client.get("/api/v1/admin/overview", headers=user_hdr)
+            self.assertEqual(ov_res.status_code, 200)
+            self.assertIn("onboarding_tunnel", ov_res.json())
+
+            tun_res = client.post("/api/v1/admin/tunnel/restart", headers=admin_hdr)
+            self.assertEqual(tun_res.status_code, 200)
+            self.assertTrue(tun_res.json()["active"])
 
             # Member deletes own device cleanly
             del_my = client.delete(f"/api/v1/my-devices/{dev_id}", headers=user_hdr)

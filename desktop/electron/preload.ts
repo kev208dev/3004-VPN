@@ -24,6 +24,9 @@ contextBridge.exposeInMainWorld('vpnDesktop', {
   getUpdateState: () => ipcRenderer.invoke('update:get-state'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   installUpdate: () => ipcRenderer.invoke('update:install'),
+  getRelayState: () => ipcRenderer.invoke('relay:get-state'),
+  startRelay: () => ipcRenderer.invoke('relay:start'),
+  stopRelay: () => ipcRenderer.invoke('relay:stop'),
   onStateChange: (cb: (state: unknown) => void) => {
     const handler = (_evt: Electron.IpcRendererEvent, s: unknown) => cb(s);
     ipcRenderer.on('vpn:state', handler);
@@ -33,6 +36,11 @@ contextBridge.exposeInMainWorld('vpnDesktop', {
     const handler = (_evt: Electron.IpcRendererEvent, s: unknown) => cb(s);
     ipcRenderer.on('update:state', handler);
     return () => ipcRenderer.removeListener('update:state', handler);
+  },
+  onRelayStateChange: (cb: (state: unknown) => void) => {
+    const handler = (_evt: Electron.IpcRendererEvent, s: unknown) => cb(s);
+    ipcRenderer.on('relay:state', handler);
+    return () => ipcRenderer.removeListener('relay:state', handler);
   },
   onTrayQuickConnect: (cb: () => void) => {
     const handler = () => cb();

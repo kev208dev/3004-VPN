@@ -9,13 +9,14 @@ fi
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="/opt/3004-vpn"
 PORT="8000"
-WITH_TUNNEL="0"
+WITH_TUNNEL="1"
 AGENT_SECRET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) PORT="$2"; shift 2 ;;
     --with-tunnel) WITH_TUNNEL="1"; shift ;;
+    --no-tunnel) WITH_TUNNEL="0"; shift ;;
     --agent-secret) AGENT_SECRET="$2"; shift 2 ;;
     *) echo "알 수 없는 옵션: $1" >&2; exit 1 ;;
   esac

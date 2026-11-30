@@ -45,10 +45,17 @@ async function fetchOnce(
 }
 
 function isDeadCloudflareResponse(res: Response, baseUrl: string): boolean {
-  if (res.status === 530 || res.status === 502 || res.status === 521 || res.status === 522 || res.status === 523) {
+  if (
+    res.status === 530 ||
+    res.status === 502 ||
+    res.status === 503 ||
+    res.status === 521 ||
+    res.status === 522 ||
+    res.status === 523
+  ) {
     return true;
   }
-  if (res.status === 404 && baseUrl.includes('.trycloudflare.com')) {
+  if (baseUrl.includes('.trycloudflare.com') || baseUrl.includes('.lhr.life')) {
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return true;
   }
@@ -335,5 +342,14 @@ export const apiClient = {
       '/api/v1/admin/reconcile',
       { method: 'POST' },
       token
+    ),
+
+  restartOnboardingTunnel: (baseUrl: string, token: string) =>
+    requestJson<{ active: boolean; url: string | null }>(
+      baseUrl,
+      '/api/v1/admin/tunnel/restart',
+      { method: 'POST' },
+      token,
+      12000
     ),
 };

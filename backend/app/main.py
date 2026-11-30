@@ -4,6 +4,8 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -427,6 +429,69 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     # ---------------- Admin Endpoints ---------------- #
 
+    _TRYCF_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+    def _get_onboarding_tunnel_state() -> dict[str, Any]:
+        if os.environ.get("VPN3004_MOCK_WG") == "1":
+            return {"active": False, "url": None}
+        try:
+            st = subprocess.run(
+                ["systemctl", "is-active", "3004-vpn-tunnel.service"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            active = st.returncode == 0 and st.stdout.strip() == "active"
+            if not active:
+                return {"active": False, "url": None}
+            logs = subprocess.run(
+                ["journalctl", "-u", "3004-vpn-tunnel.service", "-b", "-n", "80", "--no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            matches = _TRYCF_RE.findall(logs.stdout or "")
+            return {"active": True, "url": matches[-1] if matches else None}
+        except Exception:
+            return {"active": False, "url": None}
+
+    @app.post("/api/v1/admin/tunnel/restart")
+    def admin_restart_onboarding_tunnel(_: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+        if os.environ.get("VPN3004_MOCK_WG") == "1":
+            return {"active": True, "url": "https://mock-onboarding-tunnel.trycloudflare.com"}
+        unit_path = Path("/etc/systemd/system/3004-vpn-tunnel.service")
+        cf_bin = "/usr/bin/cloudflared" if Path("/usr/bin/cloudflared").exists() else "/usr/local/bin/cloudflared"
+        if not Path(cf_bin).exists():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="서버에 cloudflared가 설치되어 있지 않습니다. deploy-backend.sh를 한 번 실행해 주세요.",
+            )
+        if not unit_path.exists():
+            unit_path.write_text(
+                "[Unit]\n"
+                "Description=Cloudflare HTTPS Tunnel for 3004-VPN API\n"
+                "After=3004-vpn-api.service\n"
+                "Wants=3004-vpn-api.service\n\n"
+                "[Service]\n"
+                "Type=simple\n"
+                f"ExecStart={cf_bin} tunnel --no-autoupdate --url http://127.0.0.1:8000\n"
+                "Restart=always\n"
+                "RestartSec=5\n\n"
+                "[Install]\n"
+                "WantedBy=multi-user.target\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=5)
+
+        subprocess.run(["systemctl", "enable", "3004-vpn-tunnel.service"], check=False, timeout=5)
+        subprocess.run(["systemctl", "restart", "3004-vpn-tunnel.service"], check=False, timeout=8)
+        for _ in range(14):
+            time.sleep(0.5)
+            cur = _get_onboarding_tunnel_state()
+            if cur["active"] and cur["url"]:
+                return cur
+        return _get_onboarding_tunnel_state()
+
     @app.get("/api/v1/admin/overview")
     def admin_overview(_: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
         live_stats = wg_driver.get_live_stats()
@@ -477,7 +542,13 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                     "updated_at": d["updated_at"],
                 }
             )
-        return {"users": users, "invites": invites, "nodes": nodes, "devices": devices}
+        return {
+            "users": users,
+            "invites": invites,
+            "nodes": nodes,
+            "devices": devices,
+            "onboarding_tunnel": _get_onboarding_tunnel_state(),
+        }
 
     @app.post("/api/v1/admin/users/{user_id}/role")
     def admin_update_user_role(

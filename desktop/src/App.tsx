@@ -45,6 +45,7 @@ import {
   AppUpdateState,
   ConnectSession,
   MyDeviceItem,
+  OnboardingTunnelState,
   PersistedSettings,
   TunnelRuntimeState,
   UserProfile,
@@ -238,18 +239,31 @@ export const App: React.FC = () => {
   const [busyDeviceId, setBusyDeviceId] = useState<number | null>(null);
   const [updateState, setUpdateState] = useState<AppUpdateState>({
     status: 'idle',
-    currentVersion: '1.5.5',
+    currentVersion: '1.5.6',
     availableVersion: null,
     progress: 0,
     message: null,
     manualDownloadUrl: null,
   });
+  const [relayState, setRelayState] = useState<OnboardingTunnelState>({
+    active: false,
+    starting: false,
+    url: null,
+  });
+  const [togglingRelay, setTogglingRelay] = useState(false);
 
   useEffect(() => {
     const bridge = window.vpnDesktop;
     if (!bridge?.getUpdateState || !bridge?.onUpdateStateChange) return;
     void bridge.getUpdateState().then((s) => setUpdateState(s)).catch(() => undefined);
     return bridge.onUpdateStateChange((next) => setUpdateState(next));
+  }, []);
+
+  useEffect(() => {
+    const bridge = window.vpnDesktop;
+    if (!bridge?.getRelayState || !bridge?.onRelayStateChange) return;
+    void bridge.getRelayState().then((s) => setRelayState(s)).catch(() => undefined);
+    return bridge.onRelayStateChange((next) => setRelayState(next));
   }, []);
 
   // Admin states
@@ -2075,7 +2089,131 @@ export const App: React.FC = () => {
                   <div className="section-title">
                     <ShinyText text="초대코드 발행" speed={5} />
                   </div>
-                  <div className="section-desc">신규 사용자 가입을 위한 1회용 인증 코드를 발급합니다.</div>
+                  <div className="section-desc">
+                    신규 기기 첫 가입 시에는 아래 <strong>외부 접속 주소</strong>와 <strong>초대코드</strong>를 함께 전달하세요. (한 번 연결된 뒤에는 외부 주소 없이 자동 연결됩니다.)
+                  </div>
+
+                  {(() => {
+                    const liveUrl = relayState.url || overview?.onboarding_tunnel?.url || null;
+                    const isLocalRelay = Boolean(relayState.active && relayState.url);
+                    return (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--border-hairline)',
+                          background: 'rgba(255, 255, 255, 0.025)',
+                          marginBottom: 12,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600 }}>
+                            <span className={`status-dot ${liveUrl ? 'online' : ''}`} />
+                            <span>신규 기기용 외부 접속 주소</span>
+                          </div>
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              color: liveUrl ? '#86efac' : 'var(--text-muted)',
+                              marginTop: 3,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {liveUrl || '꺼져 있음 — 새 노트북·폰 초대 시 [외부 주소 열기]를 눌러 주세요'}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          {liveUrl && (
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              style={{ padding: '5px 10px', fontSize: 11.5 }}
+                              onClick={() => {
+                                void navigator.clipboard.writeText(liveUrl);
+                                showToast(`외부 접속 주소 복사됨: ${liveUrl}`);
+                              }}
+                            >
+                              <CopyIcon size={12} />
+                              <span>주소 복사</span>
+                            </button>
+                          )}
+                          {isLocalRelay ? (
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              style={{ padding: '5px 10px', fontSize: 11.5 }}
+                              onClick={async () => {
+                                await window.vpnDesktop?.stopRelay();
+                                showToast('임시 외부 초대 주소를 닫았습니다.');
+                              }}
+                            >
+                              <span>닫기</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              disabled={togglingRelay || relayState.starting}
+                              style={{ padding: '5px 10px', fontSize: 11.5 }}
+                              onClick={async () => {
+                                if (!vpnState.connected) {
+                                  showToast('먼저 내 기기의 3004 VPN을 켠 뒤 외부 초대 주소를 열어 주세요.');
+                                  return;
+                                }
+                                setTogglingRelay(true);
+                                try {
+                                  // 1. Try local zero-install SSH HTTPS relay first (unaffected by trycloudflare 429 rate-limits)
+                                  if (window.vpnDesktop?.startRelay) {
+                                    const r = await window.vpnDesktop.startRelay();
+                                    if (r.active && r.url) {
+                                      await navigator.clipboard.writeText(r.url).catch(() => undefined);
+                                      showToast(`외부 접속 주소 활성화 및 복사됨: ${r.url}`);
+                                      return;
+                                    }
+                                  }
+                                  // 2. Fallback to server-side cloudflared restart
+                                  if (settings.token) {
+                                    const srv = await apiClient.restartOnboardingTunnel(
+                                      settings.apiUrl,
+                                      settings.token
+                                    );
+                                    await loadAdminOverview(false);
+                                    if (srv.url) {
+                                      await navigator.clipboard.writeText(srv.url).catch(() => undefined);
+                                      showToast(`외부 접속 주소 활성화 및 복사됨: ${srv.url}`);
+                                      return;
+                                    }
+                                  }
+                                  showToast('외부 초대 주소를 생성하지 못했습니다.');
+                                } catch (err) {
+                                  showToast(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setTogglingRelay(false);
+                                }
+                              }}
+                            >
+                              <RefreshIcon size={12} spinning={togglingRelay || Boolean(relayState.starting)} />
+                              <span>
+                                {togglingRelay || relayState.starting
+                                  ? '여는 중...'
+                                  : liveUrl
+                                  ? '새 주소 발급'
+                                  : '외부 주소 열기'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
                     <input
                       className="input"

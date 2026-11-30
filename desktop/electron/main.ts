@@ -13,7 +13,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as net from 'net';
 import * as crypto from 'crypto';
-import { execFile, spawn } from 'child_process';
+import { execFile, spawn, ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import { autoUpdater } from 'electron-updater';
 
@@ -50,6 +50,145 @@ const updateState: AppUpdateState = {
 };
 let updateCheckSilent = true;
 let updaterInitialized = false;
+
+interface OnboardingRelayState {
+  active: boolean;
+  starting: boolean;
+  url: string | null;
+  error: string | null;
+  source: 'relay';
+}
+
+let relayProc: ChildProcess | null = null;
+const relayState: OnboardingRelayState = {
+  active: false,
+  starting: false,
+  url: null,
+  error: null,
+  source: 'relay',
+};
+
+function broadcastRelayState(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('relay:state', { ...relayState });
+  }
+}
+
+function stopOnboardingRelay(): OnboardingRelayState {
+  if (relayProc) {
+    try {
+      relayProc.kill();
+    } catch {
+      // ignore
+    }
+    relayProc = null;
+  }
+  relayState.active = false;
+  relayState.starting = false;
+  relayState.url = null;
+  relayState.error = null;
+  broadcastRelayState();
+  return { ...relayState };
+}
+
+function startOnboardingRelay(): Promise<OnboardingRelayState> {
+  if (relayState.active && relayState.url) {
+    return Promise.resolve({ ...relayState });
+  }
+  stopOnboardingRelay();
+  relayState.starting = true;
+  relayState.error = null;
+  broadcastRelayState();
+
+  return new Promise((resolve) => {
+    const sshBin =
+      process.platform === 'win32'
+        ? path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
+        : '/usr/bin/ssh';
+    const cmd = fs.existsSync(sshBin) ? sshBin : 'ssh';
+    const proc = spawn(
+      cmd,
+      [
+        '-T',
+        '-o',
+        'StrictHostKeyChecking=accept-new',
+        '-o',
+        'ExitOnForwardFailure=yes',
+        '-o',
+        'ServerAliveInterval=25',
+        '-R',
+        '80:10.77.0.1:8000',
+        'nokey@localhost.run',
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    relayProc = proc;
+    let settled = false;
+    let buf = '';
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        stopOnboardingRelay();
+        relayState.error = '외부 초대 터널 생성 시간이 초과되었습니다. 먼저 3004 VPN을 연결한 뒤 다시 시도해 주세요.';
+        broadcastRelayState();
+        resolve({ ...relayState });
+      }
+    }, 10000);
+
+    const onChunk = (chunk: Buffer) => {
+      buf = (buf + chunk.toString('utf-8')).slice(-4096);
+      const all = buf.match(/https:\/\/[a-zA-Z0-9.-]+\.lhr\.life/g);
+      if (all && all.length > 0) {
+        const latestUrl = all[all.length - 1];
+        const changed = relayState.url !== latestUrl || !relayState.active;
+        relayState.active = true;
+        relayState.starting = false;
+        relayState.url = latestUrl;
+        relayState.error = null;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          broadcastRelayState();
+          resolve({ ...relayState });
+        } else if (changed) {
+          broadcastRelayState();
+        }
+      }
+    };
+
+    proc.stdout?.on('data', onChunk);
+    proc.stderr?.on('data', onChunk);
+    proc.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        relayProc = null;
+        relayState.active = false;
+        relayState.starting = false;
+        relayState.error = err.message;
+        broadcastRelayState();
+        resolve({ ...relayState });
+      }
+    });
+    proc.on('close', () => {
+      if (relayProc === proc) {
+        relayProc = null;
+        relayState.active = false;
+        relayState.starting = false;
+        relayState.url = null;
+        broadcastRelayState();
+      }
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        relayState.error = '외부 초대 터널이 종료되었습니다.';
+        broadcastRelayState();
+        resolve({ ...relayState });
+      }
+    });
+  });
+}
 
 interface PersistedSettings {
   apiUrl: string;
@@ -1165,6 +1304,7 @@ function createWindow(): void {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  stopOnboardingRelay();
 });
 
 app.whenReady().then(() => {
@@ -1378,6 +1518,10 @@ app.whenReady().then(() => {
   ipcMain.handle('update:get-state', () => ({ ...updateState, currentVersion: app.getVersion() }));
   ipcMain.handle('update:check', async () => checkForAppUpdates(false));
   ipcMain.handle('update:install', async () => triggerInstallUpdate());
+
+  ipcMain.handle('relay:get-state', () => ({ ...relayState }));
+  ipcMain.handle('relay:start', async () => startOnboardingRelay());
+  ipcMain.handle('relay:stop', () => stopOnboardingRelay());
 
   if (app.isPackaged) {
     initAutoUpdater();

@@ -105,11 +105,20 @@ export interface AdminInviteItem {
   created_at: string;
 }
 
+export interface OnboardingTunnelState {
+  active: boolean;
+  starting?: boolean;
+  url: string | null;
+  error?: string | null;
+  source?: 'server' | 'relay';
+}
+
 export interface AdminOverview {
   users: UserProfile[];
   invites: AdminInviteItem[];
   nodes: VpnNode[];
   devices: AdminDeviceItem[];
+  onboarding_tunnel?: OnboardingTunnelState;
 }
 
 export type UpdateStatus =
@@ -160,8 +169,12 @@ declare global {
       getUpdateState: () => Promise<AppUpdateState>;
       checkForUpdates: () => Promise<AppUpdateState>;
       installUpdate: () => Promise<void>;
+      getRelayState: () => Promise<OnboardingTunnelState>;
+      startRelay: () => Promise<OnboardingTunnelState>;
+      stopRelay: () => Promise<OnboardingTunnelState>;
       onStateChange: (cb: (state: TunnelRuntimeState) => void) => () => void;
       onUpdateStateChange: (cb: (state: AppUpdateState) => void) => () => void;
+      onRelayStateChange: (cb: (state: OnboardingTunnelState) => void) => () => void;
       onTrayQuickConnect: (cb: () => void) => () => void;
     };
   }
