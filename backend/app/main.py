@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import (
@@ -332,7 +332,11 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         raise HTTPException(status_code=status.HTTP_507_INSUFFICIENT_STORAGE, detail="해당 노드에 남는 VPN IP가 없습니다.")
 
     @app.post("/api/v1/connect", response_model=ConnectResponse)
-    def connect_device(req: ConnectRequest, user: dict[str, Any] = Depends(get_current_user)) -> ConnectResponse:
+    def connect_device(
+        req: ConnectRequest,
+        background_tasks: BackgroundTasks,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> ConnectResponse:
         with db.conn() as c:
             node = c.execute("SELECT * FROM nodes WHERE id = ? AND enabled = 1", (req.node_id,)).fetchone()
             if not node:
@@ -357,8 +361,15 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
             label = f"{user['username']}:{req.device_name}"
             if node["is_local"]:
-                wg_driver.upsert_peer(pub_key, assigned_ip, label=label, old_public_key=old_pub)
+                # IMPORTANT: Never remove old_pub synchronously before the HTTP response is flushed over wg0!
+                wg_driver.upsert_peer(pub_key, assigned_ip, label=label, old_public_key=None)
                 server_pub = wg_driver.get_server_public_key()
+                if old_pub and old_pub != pub_key:
+                    def _deferred_remove(stale_key: str) -> None:
+                        time.sleep(2.5)
+                        wg_driver.remove_peer(stale_key)
+
+                    background_tasks.add_task(_deferred_remove, old_pub)
             else:
                 agent = RemoteNodeAgentClient(node["agent_url"], node["agent_secret"])
                 server_pub = agent.sync_peer(pub_key, assigned_ip, label=label, old_public_key=old_pub)
@@ -429,7 +440,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     # ---------------- Admin Endpoints ---------------- #
 
-    _TRYCF_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    _TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:trycloudflare\.com|lhr\.life)")
 
     def _get_onboarding_tunnel_state() -> dict[str, Any]:
         if os.environ.get("VPN3004_MOCK_WG") == "1":
@@ -445,12 +456,12 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             if not active:
                 return {"active": False, "url": None}
             logs = subprocess.run(
-                ["journalctl", "-u", "3004-vpn-tunnel.service", "-b", "-n", "80", "--no-pager"],
+                ["journalctl", "-u", "3004-vpn-tunnel.service", "-b", "-n", "100", "--no-pager"],
                 capture_output=True,
                 text=True,
                 timeout=3,
             )
-            matches = _TRYCF_RE.findall(logs.stdout or "")
+            matches = _TUNNEL_URL_RE.findall(logs.stdout or "")
             return {"active": True, "url": matches[-1] if matches else None}
         except Exception:
             return {"active": False, "url": None}
@@ -461,15 +472,10 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             return {"active": True, "url": "https://mock-onboarding-tunnel.trycloudflare.com"}
         unit_path = Path("/etc/systemd/system/3004-vpn-tunnel.service")
         cf_bin = "/usr/bin/cloudflared" if Path("/usr/bin/cloudflared").exists() else "/usr/local/bin/cloudflared"
-        if not Path(cf_bin).exists():
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="서버에 cloudflared가 설치되어 있지 않습니다. deploy-backend.sh를 한 번 실행해 주세요.",
-            )
-        if not unit_path.exists():
+        if Path(cf_bin).exists():
             unit_path.write_text(
                 "[Unit]\n"
-                "Description=Cloudflare HTTPS Tunnel for 3004-VPN API\n"
+                "Description=External HTTPS Onboarding Tunnel for 3004-VPN API\n"
                 "After=3004-vpn-api.service\n"
                 "Wants=3004-vpn-api.service\n\n"
                 "[Service]\n"
@@ -482,10 +488,33 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                 encoding="utf-8",
             )
             subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=5)
+            subprocess.run(["systemctl", "enable", "3004-vpn-tunnel.service"], check=False, timeout=5)
+            subprocess.run(["systemctl", "restart", "3004-vpn-tunnel.service"], check=False, timeout=8)
+            for _ in range(10):
+                time.sleep(0.5)
+                cur = _get_onboarding_tunnel_state()
+                if cur["active"] and cur["url"]:
+                    return cur
 
+        # Automatic fallback to OpenSSH localhost.run HTTPS tunnel when trycloudflare hits HTTP 429!
+        unit_path.write_text(
+            "[Unit]\n"
+            "Description=External HTTPS Onboarding Tunnel (localhost.run) for 3004-VPN API\n"
+            "After=3004-vpn-api.service\n"
+            "Wants=3004-vpn-api.service\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "ExecStart=/usr/bin/ssh -T -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 -R 80:127.0.0.1:8000 nokey@localhost.run\n"
+            "Restart=always\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=5)
         subprocess.run(["systemctl", "enable", "3004-vpn-tunnel.service"], check=False, timeout=5)
         subprocess.run(["systemctl", "restart", "3004-vpn-tunnel.service"], check=False, timeout=8)
-        for _ in range(14):
+        for _ in range(12):
             time.sleep(0.5)
             cur = _get_onboarding_tunnel_state()
             if cur["active"] and cur["url"]:

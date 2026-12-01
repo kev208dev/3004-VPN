@@ -115,8 +115,31 @@ EOF
   systemctl daemon-reload
   systemctl enable --now 3004-vpn-tunnel.service
   systemctl restart 3004-vpn-tunnel.service
-  sleep 4
-  TUNNEL_URL="$(journalctl -u 3004-vpn-tunnel.service -n 30 --no-pager | grep -oE 'https://[a-zA-Z0-9-]+\\.trycloudflare\\.com' | tail -n 1 || true)"
+  sleep 5
+  TUNNEL_URL="$(journalctl -u 3004-vpn-tunnel.service -n 35 --no-pager | grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
+  if [[ -z "${TUNNEL_URL}" ]]; then
+    echo "   -> trycloudflare 발급 제한(429) 감지: OpenSSH(localhost.run) HTTPS 터널로 자동 전환합니다..."
+    cat >/etc/systemd/system/3004-vpn-tunnel.service <<EOF
+[Unit]
+Description=External HTTPS Tunnel (localhost.run) for 3004-VPN API
+After=3004-vpn-api.service
+Wants=3004-vpn-api.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -T -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 -R 80:127.0.0.1:${PORT} nokey@localhost.run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now 3004-vpn-tunnel.service
+    systemctl restart 3004-vpn-tunnel.service
+    sleep 4
+    TUNNEL_URL="$(journalctl -u 3004-vpn-tunnel.service -n 45 --no-pager | grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' | tail -n 1 || true)"
+  fi
 else
   echo "[5/5] 터널 옵션 생략됨 (필요 시 --with-tunnel 추가 가능)"
   TUNNEL_URL=""

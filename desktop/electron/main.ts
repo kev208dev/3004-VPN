@@ -199,6 +199,8 @@ interface PersistedSettings {
   launchAtStartup: boolean;
   autoConnect: boolean;
   tunnelMode: 'full' | 'split';
+  clientPrivateKey?: string;
+  clientPublicKey?: string;
   cachedUser?: unknown;
   cachedNodes?: unknown[];
   cachedSessions?: Record<string, unknown>;
@@ -245,6 +247,17 @@ function getSettingsPath(): string {
   return path.join(app.getPath('userData'), 'settings.json');
 }
 
+function generateClientX25519Keypair(): { clientPrivateKey: string; clientPublicKey: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+  const rawPriv = (privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer)
+    .subarray(-32)
+    .toString('base64');
+  const rawPub = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer)
+    .subarray(-32)
+    .toString('base64');
+  return { clientPrivateKey: rawPriv, clientPublicKey: rawPub };
+}
+
 function loadSettings(): PersistedSettings {
   const file = getSettingsPath();
   const defaultUid = `desk-${crypto.randomBytes(6).toString('hex')}`;
@@ -260,14 +273,22 @@ function loadSettings(): PersistedSettings {
   };
   try {
     if (fs.existsSync(file)) {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-      return { ...defaults, ...parsed };
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<PersistedSettings>;
+      const merged: PersistedSettings = { ...defaults, ...parsed };
+      if (!merged.clientPrivateKey || !merged.clientPublicKey) {
+        const kp = generateClientX25519Keypair();
+        merged.clientPrivateKey = kp.clientPrivateKey;
+        merged.clientPublicKey = kp.clientPublicKey;
+        saveSettings(merged);
+      }
+      return merged;
     }
   } catch {
     // ignore corrupt settings
   }
-  saveSettings(defaults);
-  return defaults;
+  const withKeys: PersistedSettings = { ...defaults, ...generateClientX25519Keypair() };
+  saveSettings(withKeys);
+  return withKeys;
 }
 
 function saveSettings(next: PersistedSettings): void {

@@ -41,6 +41,8 @@ export interface PersistedSettings {
   launchAtStartup: boolean;
   autoConnect: boolean;
   tunnelMode: 'full' | 'split';
+  clientPrivateKey?: string;
+  clientPublicKey?: string;
   cachedUser?: UserProfile | null;
   cachedNodes?: VpnNode[];
   cachedSessions?: Record<string, ConnectSession>;

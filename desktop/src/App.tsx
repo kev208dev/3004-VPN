@@ -239,7 +239,7 @@ export const App: React.FC = () => {
   const [busyDeviceId, setBusyDeviceId] = useState<number | null>(null);
   const [updateState, setUpdateState] = useState<AppUpdateState>({
     status: 'idle',
-    currentVersion: '1.5.7',
+    currentVersion: '1.5.8',
     availableVersion: null,
     progress: 0,
     message: null,
@@ -540,13 +540,25 @@ export const App: React.FC = () => {
 
         let issued: ConnectSession | null = null;
         try {
-          issued = await apiClient.connect(settings.apiUrl, settings.token, {
-            node_id: target.id,
-            device_uid: settings.deviceUid,
-            device_name: settings.deviceName,
-            platform: osPlat,
-            mode: settings.tunnelMode,
-          });
+          const hasLocalCache = Boolean(settings.cachedSessions?.[target.id]);
+          const rawIssued = await apiClient.connect(
+            settings.apiUrl,
+            settings.token,
+            {
+              node_id: target.id,
+              device_uid: settings.deviceUid,
+              device_name: settings.deviceName,
+              platform: osPlat,
+              mode: settings.tunnelMode,
+              ...(settings.clientPublicKey ? { client_public_key: settings.clientPublicKey } : {}),
+            },
+            hasLocalCache ? 3200 : 8000
+          );
+          const resolvedConfig =
+            settings.clientPrivateKey && rawIssued.config.includes('<CLIENT_LOCAL_PRIVATE_KEY>')
+              ? rawIssued.config.replace('<CLIENT_LOCAL_PRIVATE_KEY>', settings.clientPrivateKey)
+              : rawIssued.config;
+          issued = { ...rawIssued, config: resolvedConfig };
           setSession(issued);
           await patchSettings({
             cachedSessions: {
@@ -622,6 +634,8 @@ export const App: React.FC = () => {
       selectedNode,
       settings.apiUrl,
       settings.cachedSessions,
+      settings.clientPrivateKey,
+      settings.clientPublicKey,
       settings.deviceName,
       settings.deviceUid,
       settings.token,
@@ -1894,8 +1908,17 @@ export const App: React.FC = () => {
                       onClick={async () => {
                         const normalized = normalizeServerUrl(urlInput);
                         setUrlInput(normalized);
+                        clearInternalGatewayPreference();
+                        if (vpnState.connected && window.vpnDesktop) {
+                          await window.vpnDesktop.disconnectTunnel().catch(() => undefined);
+                        }
                         await patchSettings({ apiUrl: normalized });
-                        showToast('컨트롤 게이트웨이 주소가 저장되었습니다.');
+                        try {
+                          const h = await apiClient.checkHealth(normalized);
+                          showToast(`게이트웨이 확인 및 저장 완료 (${h.rttMs} ms) — 이제 전원 버튼을 눌러 연결하세요.`);
+                        } catch {
+                          showToast('주소는 저장되었으나 현재 해당 주소에 응답이 없습니다.');
+                        }
                       }}
                     >
                       주소 저장

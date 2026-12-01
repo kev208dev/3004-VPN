@@ -291,14 +291,16 @@ export const apiClient = {
       device_name: string;
       platform: 'windows' | 'macos' | 'linux' | 'other';
       mode: 'full' | 'split';
-    }
+      client_public_key?: string;
+    },
+    timeoutMs = 8000
   ) =>
     requestJson<ConnectSession>(
       baseUrl,
       '/api/v1/connect',
       { method: 'POST', body: JSON.stringify(payload) },
       token,
-      8000
+      timeoutMs
     ),
 
   getAdminOverview: (baseUrl: string, token: string) =>
