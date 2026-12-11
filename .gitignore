@@ -32,6 +32,10 @@ desktop/release/
 desktop/out/
 desktop/resources/wireguard/
 
+# Website (Vite)
+website/node_modules/
+website/dist/
+
 # Mobile (Flutter)
 mobile/.dart_tool/
 mobile/.packages
