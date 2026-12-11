@@ -30,6 +30,7 @@ desktop/dist/
 desktop/dist-electron/
 desktop/release/
 desktop/out/
+desktop/resources/wireguard/
 
 # Mobile (Flutter)
 mobile/.dart_tool/

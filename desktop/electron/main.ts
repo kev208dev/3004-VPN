@@ -218,6 +218,7 @@ interface TunnelRuntimeState {
   txSpeedBps: number;
   toolMissing: boolean;
   lastError: string | null;
+  statusMessage: string | null;
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -241,6 +242,7 @@ const state: TunnelRuntimeState = {
   txSpeedBps: 0,
   toolMissing: false,
   lastError: null,
+  statusMessage: null,
 };
 
 function getSettingsPath(): string {
@@ -1035,9 +1037,115 @@ async function configureStartupLaunch(enabled: boolean): Promise<void> {
   }
 }
 
-async function runWindowsWireGuardElevated(args: string[]): Promise<void> {
-  const wgExe = path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'WireGuard', 'wireguard.exe');
-  if (!fs.existsSync(wgExe)) {
+function findWindowsWireGuardExe(): string | null {
+  const candidates = [
+    path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'WireGuard', 'wireguard.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'WireGuard', 'wireguard.exe'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+async function resolveLatestWindowsWireGuardMsiUrl(): Promise<string> {
+  const baseUrl = 'https://download.wireguard.com/windows-client';
+  const fallback = `${baseUrl}/wireguard-amd64-0.5.3.msi`;
+  try {
+    const res = await fetch(`${baseUrl}/latest.sig`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) {
+      const text = await res.text();
+      const match = text.match(/\b(wireguard-amd64-[\d.]+\.msi)\b/i);
+      if (match && match[1]) {
+        return `${baseUrl}/${match[1]}`;
+      }
+    }
+  } catch {
+    // fall back to known stable MSI
+  }
+  return fallback;
+}
+
+async function ensureWindowsWireGuardInstalled(): Promise<string> {
+  const existing = findWindowsWireGuardExe();
+  if (existing) return existing;
+
+  state.statusMessage = 'WireGuard 드라이버 자동 설치 중...';
+  broadcastState();
+
+  let tempMsiPath: string | null = null;
+  try {
+    const bundledCandidates = [
+      path.join(process.resourcesPath, 'wireguard', 'wireguard-amd64.msi'),
+      path.join(__dirname, '../resources/wireguard/wireguard-amd64.msi'),
+    ];
+    let msiPath = bundledCandidates.find((p) => fs.existsSync(p)) ?? null;
+
+    if (!msiPath) {
+      state.statusMessage = 'WireGuard 드라이버 다운로드 중...';
+      broadcastState();
+      const url = await resolveLatestWindowsWireGuardMsiUrl();
+      const res = await fetch(url, { signal: AbortSignal.timeout(45000) });
+      if (!res.ok) {
+        throw new Error(`WireGuard 설치 파일 다운로드 실패 (HTTP ${res.status})`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 500_000) {
+        throw new Error('다운로드된 WireGuard 설치 파일이 올바르지 않습니다.');
+      }
+      tempMsiPath = path.join(os.tmpdir(), `3004vpn-wireguard-${Date.now()}.msi`);
+      fs.writeFileSync(tempMsiPath, buf);
+      msiPath = tempMsiPath;
+    }
+
+    state.statusMessage = 'WireGuard 드라이버 자동 설치 중...';
+    broadcastState();
+
+    const msiArgs = ['/i', msiPath, 'DO_NOT_LAUNCH=1', '/qn', '/norestart'];
+    try {
+      await execFileAsync('msiexec.exe', msiArgs, {
+        windowsHide: true,
+        timeout: 120000,
+      });
+    } catch {
+      const escapedArgs = msiArgs.map((a) => `\`"${a.replace(/"/g, '')}\`"`).join(',');
+      const psCmd = `Start-Process -FilePath "msiexec.exe" -ArgumentList ${escapedArgs} -Verb RunAs -Wait -WindowStyle Hidden`;
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psCmd], {
+        windowsHide: true,
+        timeout: 120000,
+      });
+    }
+
+    for (let i = 0; i < 20; i++) {
+      const installed = findWindowsWireGuardExe();
+      if (installed) {
+        state.toolMissing = false;
+        return installed;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    state.toolMissing = true;
+    throw new Error(
+      'WireGuard Windows 드라이버 자동 설치에 실패했습니다. 관리자 권한으로 다시 시도하거나 wireguard.com/install 에서 수동 설치해 주세요.'
+    );
+  } finally {
+    state.statusMessage = null;
+    if (tempMsiPath) {
+      try {
+        fs.unlinkSync(tempMsiPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
+async function runWindowsWireGuardElevated(args: string[], autoInstall = false): Promise<void> {
+  const wgExe = autoInstall ? await ensureWindowsWireGuardInstalled() : findWindowsWireGuardExe();
+  if (!wgExe) {
     state.toolMissing = true;
     throw new Error('WireGuard Windows 드라이버가 설치되어 있지 않습니다. wireguard.com/install 에서 먼저 설치해 주세요.');
   }
@@ -1058,6 +1166,7 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
   tunnelOpInFlight = true;
   state.connecting = true;
   state.lastError = null;
+  state.statusMessage = null;
   state.toolMissing = false;
   broadcastState();
 
@@ -1073,9 +1182,9 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
       fs.writeFileSync(confPath, normalizedConfig, { encoding: 'ascii', mode: 0o600 });
       activeConfPath = confPath;
       if (await windowsTunnelServiceExists()) {
-        await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN']).catch(() => undefined);
+        await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN'], false).catch(() => undefined);
       }
-      await runWindowsWireGuardElevated(['/installtunnelservice', confPath]);
+      await runWindowsWireGuardElevated(['/installtunnelservice', confPath], true);
     } else if (process.platform === 'darwin') {
       const wgQuick = findMacBinary('wg-quick');
       if (!wgQuick) {
@@ -1110,6 +1219,7 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
   } catch (err) {
     state.connected = false;
     state.connecting = false;
+    state.statusMessage = null;
     state.lastError = err instanceof Error ? err.message : String(err);
     broadcastState();
     throw err;

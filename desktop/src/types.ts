@@ -60,6 +60,7 @@ export interface TunnelRuntimeState {
   txSpeedBps: number;
   toolMissing: boolean;
   lastError: string | null;
+  statusMessage?: string | null;
   platform?: string;
 }
 

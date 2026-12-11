@@ -42,6 +42,7 @@ jobs:
         working-directory: desktop
         run: |
           npm install
+          npm run fetch:wg-win
           npm run build
           npx electron-builder --win nsis --publish never
       - name: Upload Windows Installer Artifact

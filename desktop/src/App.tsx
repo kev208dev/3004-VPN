@@ -1274,7 +1274,7 @@ export const App: React.FC = () => {
                     <ShinyText
                       text={
                         vpnState.connecting
-                          ? '터널 협상 중'
+                          ? vpnState.statusMessage || '터널 협상 중'
                           : vpnState.connected
                           ? 'WireGuard 암호화 활성'
                           : '연결 해제됨'
@@ -1356,7 +1356,7 @@ export const App: React.FC = () => {
                     }`}
                   >
                     {vpnState.connecting
-                      ? 'CONNECTING...'
+                      ? vpnState.statusMessage || 'CONNECTING...'
                       : vpnState.connected
                       ? 'CONNECTED · 클릭하여 해제'
                       : 'DISCONNECTED · 클릭하여 연결'}

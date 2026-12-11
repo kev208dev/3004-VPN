@@ -1,6 +1,6 @@
 {
   "name": "vpn3004-desktop",
-  "version": "1.5.8",
+  "version": "1.5.9",
   "author": "kev208dev",
   "description": "3004 VPN — Secure WireGuard Desktop Client",
   "main": "dist-electron/main.js",
@@ -12,7 +12,8 @@
     "build": "npm run build:renderer && npm run build:electron",
     "pack:mac": "npm run build && electron-builder --mac --dir -c.mac.identity=null",
     "dist:mac": "npm run build && electron-builder --mac dmg zip -c.mac.identity=null --publish never",
-    "dist:win": "npm run build && electron-builder --win nsis --publish never"
+    "fetch:wg-win": "node scripts/fetch-wireguard-msi.mjs",
+    "dist:win": "npm run fetch:wg-win && npm run build && electron-builder --win nsis --publish never"
   },
   "build": {
     "appId": "dev.kev208.vpn3004",
@@ -25,6 +26,8 @@
       "dist/**/*",
       "dist-electron/**/*",
       "resources/**/*",
+      "!resources/wireguard/**",
+      "!resources/installer.nsh",
       "package.json"
     ],
     "mac": {
@@ -39,6 +42,15 @@
       "icon": "resources/icon.png",
       "artifactName": "3004-VPN-Setup-Windows.exe",
       "verifyUpdateCodeSignature": false,
+      "extraResources": [
+        {
+          "from": "resources/wireguard",
+          "to": "wireguard",
+          "filter": [
+            "*.msi"
+          ]
+        }
+      ],
       "target": [
         {
           "target": "nsis",
@@ -62,7 +74,8 @@
       "perMachine": true,
       "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "include": "resources/installer.nsh"
     }
   },
   "dependencies": {
