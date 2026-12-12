@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://kev208dev.github.io/3004-VPN/sitemap.xml

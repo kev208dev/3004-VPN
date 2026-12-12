@@ -7,6 +7,9 @@
 </p>
 
 <p align="center">
+  <a href="https://kev208dev.github.io/3004-VPN/">
+    <img alt="Official Website" src="https://img.shields.io/badge/website-3004%20VPN-14532d?style=for-the-badge&logo=googlechrome&logoColor=4ade80" />
+  </a>&nbsp;&nbsp;&nbsp;
   <a href="https://github.com/kev208dev/3004-VPN/releases/latest">
     <img alt="Release" src="https://img.shields.io/badge/release-v1.5.8-27272a?style=for-the-badge&logo=github&logoColor=f4f4f5" />
   </a>&nbsp;&nbsp;&nbsp;
