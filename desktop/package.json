@@ -10,8 +10,9 @@
     "build:renderer": "tsc -p tsconfig.json && vite build",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run build:renderer && npm run build:electron",
-    "pack:mac": "npm run build && electron-builder --mac --dir -c.mac.identity=null",
-    "dist:mac": "npm run build && electron-builder --mac dmg zip -c.mac.identity=null --publish never",
+    "bundle:wg-mac": "node scripts/bundle-wireguard-mac.mjs",
+    "pack:mac": "npm run bundle:wg-mac && npm run build && electron-builder --mac --dir -c.mac.identity=null",
+    "dist:mac": "npm run bundle:wg-mac && npm run build && electron-builder --mac dmg zip -c.mac.identity=null --publish never",
     "fetch:wg-win": "node scripts/fetch-wireguard-msi.mjs",
     "dist:win": "npm run fetch:wg-win && npm run build && electron-builder --win nsis --publish never"
   },
@@ -27,12 +28,19 @@
       "dist-electron/**/*",
       "resources/**/*",
       "!resources/wireguard/**",
+      "!resources/wireguard-mac/**",
       "!resources/installer.nsh",
       "package.json"
     ],
     "mac": {
       "icon": "resources/icon.png",
       "category": "public.app-category.utilities",
+      "extraResources": [
+        {
+          "from": "resources/wireguard-mac",
+          "to": "wireguard-mac"
+        }
+      ],
       "target": [
         "dmg",
         "zip"

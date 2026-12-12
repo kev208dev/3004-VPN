@@ -63,8 +63,6 @@ const SCREENSHOTS = [
   },
 ] as const;
 
-const BREW_CMD = 'brew install wireguard-tools';
-
 const DEPLOY_HQ_CMD = `git clone https://github.com/kev208dev/3004-VPN.git && cd 3004-VPN
 sudo ./scripts/deploy-backend.sh --with-tunnel`;
 
@@ -316,29 +314,6 @@ export default function App() {
                   </SpotlightCard>
                 );
               })}
-            </div>
-
-            {/* macOS wireguard-tools note */}
-            <div className="callout-bar">
-              <div className="callout-text">
-                <span className="callout-badge">macOS 최초 설치 안내</span>
-                <span>
-                  macOS에서 처음 사용하는 경우 터미널에서 WireGuard 터널 드라이버를 1회 설치해
-                  주세요.
-                </span>
-              </div>
-              <div className="code-inline-box">
-                <code className="mono">{BREW_CMD}</code>
-                <button
-                  type="button"
-                  className="copy-mini-btn"
-                  onClick={() => handleCopy('brew', BREW_CMD)}
-                  aria-label="명령어 복사"
-                >
-                  {copiedId === 'brew' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                  <span>{copiedId === 'brew' ? '복사됨' : '복사'}</span>
-                </button>
-              </div>
             </div>
           </div>
         </section>

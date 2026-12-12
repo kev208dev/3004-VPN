@@ -526,7 +526,8 @@ function broadcastState(): void {
 }
 
 const MAC_HELPER_PATH = '/usr/local/libexec/vpn3004-helper';
-const MAC_HELPER_VERSION = 'v5';
+const MAC_BUNDLED_WG_INSTALL_DIR = '/usr/local/libexec/vpn3004-wg';
+const MAC_HELPER_VERSION = 'v6';
 const MAC_WARP_CLI = '/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli';
 const WIN_WARP_CLI = path.join(
   process.env['ProgramFiles'] || 'C:\\Program Files',
@@ -739,7 +740,7 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
   const helperScript = [
     '#!/bin/sh',
     'set -e',
-    'export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"',
+    `export PATH="${MAC_BUNDLED_WG_INSTALL_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`,
     'CONF="/usr/local/etc/wireguard/wg3004.conf"',
     'ORIG_CONF="/usr/local/etc/wireguard/wg3004.orig.conf"',
     'DNS_BAK="/usr/local/etc/wireguard/wifi-dns.bak"',
@@ -945,8 +946,21 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
   const sudoRule = `${currentUser} ALL=(root) NOPASSWD: ${MAC_HELPER_PATH}\n`;
   const b64Sudo = Buffer.from(sudoRule, 'utf-8').toString('base64');
 
+  const bundledWgDir = getBundledMacWireGuardDir();
+  const hasBundledWg = fs.existsSync(path.join(bundledWgDir, 'wg-quick'));
+  const escapedBundledDir = bundledWgDir.replace(/'/g, "'\\''");
+  const installBundledCmds = hasBundledWg
+    ? [
+        `rm -rf "${MAC_BUNDLED_WG_INSTALL_DIR}"`,
+        `cp -R '${escapedBundledDir}' "${MAC_BUNDLED_WG_INSTALL_DIR}"`,
+        `/usr/sbin/chown -R root:wheel "${MAC_BUNDLED_WG_INSTALL_DIR}"`,
+        `/bin/chmod -R a+rX,go-w "${MAC_BUNDLED_WG_INSTALL_DIR}"`,
+      ]
+    : [];
+
   const installCmd = [
     'mkdir -p /usr/local/libexec /etc/sudoers.d',
+    ...installBundledCmds,
     `echo "${b64Helper}" | /usr/bin/base64 -D > "${MAC_HELPER_PATH}"`,
     `/usr/sbin/chown root:wheel "${MAC_HELPER_PATH}"`,
     `/bin/chmod 755 "${MAC_HELPER_PATH}"`,
@@ -985,8 +999,16 @@ function invokeMacHelper(action: 'up' | 'up-cached' | 'down' | 'repair', configT
   });
 }
 
+function getBundledMacWireGuardDir(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'wireguard-mac')
+    : path.resolve(__dirname, '../resources/wireguard-mac');
+}
+
 function findMacBinary(name: string): string | null {
   const candidates = [
+    path.join(getBundledMacWireGuardDir(), name),
+    `${MAC_BUNDLED_WG_INSTALL_DIR}/${name}`,
     `/opt/homebrew/bin/${name}`,
     `/usr/local/bin/${name}`,
     `/usr/bin/${name}`,

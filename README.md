@@ -51,12 +51,6 @@
   </a>
 </p>
 
-macOS에서 처음 사용하는 경우 터널 드라이버를 1회 설치합니다:
-
-```bash
-brew install wireguard-tools
-```
-
 &nbsp;
 
 ## 작동 구조 (How It Works)

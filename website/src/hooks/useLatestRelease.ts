@@ -39,7 +39,7 @@ const DEFAULT_DOWNLOADS: Record<'windows' | 'macos' | 'android', PlatformDownloa
     name: 'macOS',
     ext: '.dmg',
     subtitle: 'Apple Silicon & Intel 통합 앱 번들',
-    requirement: '최초 1회 brew install wireguard-tools 필요',
+    requirement: 'WireGuard 드라이버 내장 · 별도 설치 없이 바로 연결',
     fileName: '3004-VPN-macOS.dmg',
     url: `${BASE_DOWNLOAD}/3004-VPN-macOS.dmg`,
   },
