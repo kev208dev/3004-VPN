@@ -16,9 +16,7 @@ import {
   AndroidIcon,
   AppleIcon,
   BrandShieldLogo,
-  CheckIcon,
   ConsoleIcon,
-  CopyIcon,
   CpuIcon,
   DevicesIcon,
   DownloadFileIcon,
@@ -26,12 +24,11 @@ import {
   GlobeIcon,
   KeyIcon,
   ShieldCheckIcon,
-  SlidersIcon,
   WindowsIcon,
   ZapIcon,
 } from './icons';
 
-type SectionId = 'overview' | 'download' | 'architecture' | 'features' | 'deploy';
+type SectionId = 'overview' | 'download' | 'architecture' | 'features';
 
 const REPO_URL = 'https://github.com/kev208dev/3004-VPN';
 const ACTIONS_URL = `${REPO_URL}/actions`;
@@ -63,18 +60,11 @@ const SCREENSHOTS = [
   },
 ] as const;
 
-const DEPLOY_HQ_CMD = `git clone https://github.com/kev208dev/3004-VPN.git && cd 3004-VPN
-sudo ./scripts/deploy-backend.sh --with-tunnel`;
-
-const DEPLOY_NODE_CMD = `git clone https://github.com/kev208dev/3004-VPN.git && cd 3004-VPN
-sudo ./scripts/deploy-oracle-node.sh --node-id us-west-1 --region US --name "미국 · 서부" --subnet 10.79.0.0/24`;
-
 export default function App() {
   const release = useLatestRelease();
   const userOS = useMemo(() => detectUserOS(), []);
   const [activeSection, setActiveSection] = useState<SectionId>('overview');
   const [activeShot, setActiveShot] = useState<(typeof SCREENSHOTS)[number]['id']>('home');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const primaryPlatform = useMemo(() => {
     if (userOS === 'macos') return release.downloads.macos;
@@ -88,7 +78,6 @@ export default function App() {
       { id: 'download' as SectionId, label: '다운로드', icon: <DownloadFileIcon size={14} /> },
       { id: 'architecture' as SectionId, label: '작동 구조', icon: <CpuIcon size={14} /> },
       { id: 'features' as SectionId, label: '주요 기능', icon: <GlobeIcon size={14} /> },
-      { id: 'deploy' as SectionId, label: '서버 배포', icon: <ConsoleIcon size={14} /> },
     ],
     []
   );
@@ -102,7 +91,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const ids: SectionId[] = ['overview', 'download', 'architecture', 'features', 'deploy'];
+    const ids: SectionId[] = ['overview', 'download', 'architecture', 'features'];
     const onScroll = () => {
       const offset = window.scrollY + 180;
       let current: SectionId = 'overview';
@@ -116,16 +105,6 @@ export default function App() {
     };
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
-  }, []);
-
-  const handleCopy = useCallback((id: string, text: string) => {
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(() => {
-      setCopiedId(id);
-      window.setTimeout(() => {
-        setCopiedId((prev) => (prev === id ? null : prev));
-      }, 1800);
-    });
   }, []);
 
   const currentShot = SCREENSHOTS.find((s) => s.id === activeShot) || SCREENSHOTS[0];
@@ -493,62 +472,6 @@ export default function App() {
                     <span>저지연 사내망 접속</span>
                   </div>
                 </SpotlightCard>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* SERVER DEPLOYMENT SECTION */}
-        <section id="deploy" className="section-block">
-          <div className="container">
-            <div className="section-head">
-              <span className="section-eyebrow mono">SELF-HOSTED DEPLOYMENT</span>
-              <h2 className="section-title">서버 배포 및 노드 확장</h2>
-              <p className="section-desc">
-                Ubuntu 22.04 / 24.04 환경에서 단일 스크립트로 본사 컨트롤 플레인과 글로벌 원격
-                노드를 구성할 수 있습니다.
-              </p>
-            </div>
-
-            <div className="deploy-grid">
-              <div className="terminal-card">
-                <div className="terminal-head">
-                  <div className="terminal-title">
-                    <SlidersIcon size={15} />
-                    <span>본사 컨트롤 플레인 구동</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="copy-mini-btn"
-                    onClick={() => handleCopy('hq', DEPLOY_HQ_CMD)}
-                  >
-                    {copiedId === 'hq' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                    <span>{copiedId === 'hq' ? '복사됨' : '복사'}</span>
-                  </button>
-                </div>
-                <pre className="terminal-code mono">
-                  <code>{DEPLOY_HQ_CMD}</code>
-                </pre>
-              </div>
-
-              <div className="terminal-card">
-                <div className="terminal-head">
-                  <div className="terminal-title">
-                    <GlobeIcon size={15} />
-                    <span>글로벌 클라우드 원격 노드 추가 (Ubuntu 22.04 / 24.04)</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="copy-mini-btn"
-                    onClick={() => handleCopy('node', DEPLOY_NODE_CMD)}
-                  >
-                    {copiedId === 'node' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                    <span>{copiedId === 'node' ? '복사됨' : '복사'}</span>
-                  </button>
-                </div>
-                <pre className="terminal-code mono">
-                  <code>{DEPLOY_NODE_CMD}</code>
-                </pre>
               </div>
             </div>
           </div>
