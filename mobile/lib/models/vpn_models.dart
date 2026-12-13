@@ -100,4 +100,20 @@ class ConnectSession {
       config: json['config'] as String,
     );
   }
+
+  ConnectSession withLocalPrivateKey(String localPrivateKey) {
+    final resolvedConfig = config.replaceAll('<CLIENT_LOCAL_PRIVATE_KEY>', localPrivateKey);
+    return ConnectSession(
+      deviceId: deviceId,
+      nodeId: nodeId,
+      nodeName: nodeName,
+      region: region,
+      assignedIp: assignedIp,
+      dns: dns,
+      endpoint: endpoint,
+      serverPublicKey: serverPublicKey,
+      allowedIps: allowedIps,
+      config: resolvedConfig,
+    );
+  }
 }

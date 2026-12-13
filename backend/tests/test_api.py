@@ -45,7 +45,7 @@ class TestControlPlaneAPI(unittest.TestCase):
             # 4. Friend registers with invite code
             reg = client.post(
                 "/api/v1/auth/register",
-                json={"username": "brother", "password": "secret456", "invite_code": code},
+                json={"username": "brother", "password": "secret4567", "invite_code": code},
             )
             self.assertEqual(reg.status_code, 200)
             user_token = reg.json()["access_token"]
@@ -71,9 +71,11 @@ class TestControlPlaneAPI(unittest.TestCase):
             self.assertEqual(conn1.status_code, 200)
             c1_data = conn1.json()
             self.assertEqual(c1_data["assigned_ip"], "10.77.0.2")
-            self.assertIn("AllowedIPs = 0.0.0.0/0", c1_data["config"])
+            self.assertIn("AllowedIPs = 0.0.0.0/0, ::/0", c1_data["config"])
+            self.assertTrue(c1_data.get("preshared_key"))
+            self.assertIn(f"PresharedKey = {c1_data['preshared_key']}", c1_data["config"])
 
-            # Reconnecting same device_uid keeps same IP 10.77.0.2
+            # Reconnecting same device_uid keeps same IP 10.77.0.2 and same PSK
             conn2 = client.post(
                 "/api/v1/connect",
                 headers=user_hdr,
@@ -86,11 +88,13 @@ class TestControlPlaneAPI(unittest.TestCase):
                 },
             )
             self.assertEqual(conn2.json()["assigned_ip"], "10.77.0.2")
+            self.assertEqual(conn2.json()["preshared_key"], c1_data["preshared_key"])
 
-            # Raw unmanaged peers in wg0.conf were purged; only 3004-managed peer remains!
+            # Raw unmanaged peers in wg0.conf were purged; only 3004-managed peer with PSK remains!
             rendered_conf = wg_conf.read_text(encoding="utf-8")
             self.assertNotIn("AllowedIPs = 10.77.0.3/32", rendered_conf)
             self.assertIn("AllowedIPs = 10.77.0.2/32", rendered_conf)
+            self.assertIn(f"PresharedKey = {c1_data['preshared_key']}", rendered_conf)
 
             # 7. Admin disables device -> reconnect fails with 403
             dev_id = c1_data["device_id"]
@@ -139,6 +143,114 @@ class TestControlPlaneAPI(unittest.TestCase):
             del_my = client.delete(f"/api/v1/my-devices/{dev_id}", headers=user_hdr)
             self.assertEqual(del_my.status_code, 200)
             self.assertEqual(len(client.get("/api/v1/my-devices", headers=user_hdr).json()), 0)
+
+            # 9. In-app account deletion removes devices/peers & revokes token
+            conn3 = client.post(
+                "/api/v1/connect",
+                headers=user_hdr,
+                json={
+                    "node_id": node_id,
+                    "device_uid": "mob-brother-02",
+                    "device_name": "Brother Phone",
+                    "platform": "ios",
+                    "mode": "full",
+                },
+            )
+            self.assertEqual(conn3.status_code, 200)
+            pub3 = conn3.json()["client_public_key"]
+            self.assertIn(pub3, wg_conf.read_text(encoding="utf-8"))
+
+            # Wrong password fails
+            bad_del = client.request("DELETE", "/api/v1/me", headers=user_hdr, json={"password": "wrong"})
+            self.assertEqual(bad_del.status_code, 400)
+
+            # Correct password permanently deletes account and removes WireGuard peer
+            ok_del = client.request("DELETE", "/api/v1/me", headers=user_hdr, json={"password": "secret4567"})
+            self.assertEqual(ok_del.status_code, 200)
+            self.assertTrue(ok_del.json()["deleted"])
+            self.assertNotIn(pub3, wg_conf.read_text(encoding="utf-8"))
+            self.assertEqual(client.get("/api/v1/me", headers=user_hdr).status_code, 403)
+
+    def test_security_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wg_conf = root / "wg0.conf"
+            wg_conf.write_text(
+                "[Interface]\nAddress = 10.77.0.1/24\nListenPort = 51820\nPrivateKey = K\n",
+                encoding="utf-8",
+            )
+            app = create_app(data_dir=root / "data", wg_conf_path=wg_conf)
+            client = TestClient(app)
+
+            # 1. Docs disabled by default & security headers present
+            docs_res = client.get("/docs")
+            self.assertEqual(docs_res.status_code, 404)
+            health_res = client.get("/api/v1/health")
+            self.assertEqual(health_res.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(health_res.headers.get("x-frame-options"), "DENY")
+
+            # 2. Weak password rejected with Korean guidance
+            weak = client.post("/api/v1/auth/bootstrap", json={"username": "admin", "password": "weak"})
+            self.assertEqual(weak.status_code, 422)
+            self.assertIn("10자 이상", weak.text)
+
+            # Valid strong password succeeds
+            boot = client.post("/api/v1/auth/bootstrap", json={"username": "admin", "password": "StrongPass123"})
+            self.assertEqual(boot.status_code, 200)
+            old_token = boot.json()["access_token"]
+            old_hdr = {"Authorization": f"Bearer {old_token}"}
+
+            # 3. Config injection via device_name newline & bad WireGuard key rejected
+            nodes = client.get("/api/v1/nodes", headers=old_hdr).json()
+            node_id = nodes[0]["id"]
+            inj = client.post(
+                "/api/v1/connect",
+                headers=old_hdr,
+                json={
+                    "node_id": node_id,
+                    "device_uid": "dev-inject-1",
+                    "device_name": "Evil\n[Peer]\nPublicKey = HACK",
+                    "platform": "windows",
+                },
+            )
+            self.assertEqual(inj.status_code, 422)
+
+            bad_key = client.post(
+                "/api/v1/connect",
+                headers=old_hdr,
+                json={
+                    "node_id": node_id,
+                    "device_uid": "dev-badkey-1",
+                    "device_name": "Normal PC",
+                    "platform": "windows",
+                    "client_public_key": "not-a-valid-wg-key",
+                },
+            )
+            self.assertEqual(bad_key.status_code, 422)
+
+            # 4. Password change bumps token_version -> invalidates old token, returns fresh token
+            chg = client.post(
+                "/api/v1/auth/change-password",
+                headers=old_hdr,
+                json={"current_password": "StrongPass123", "new_password": "NewStrongPass99"},
+            )
+            self.assertEqual(chg.status_code, 200)
+            new_token = chg.json()["access_token"]
+            self.assertNotEqual(old_token, new_token)
+
+            self.assertEqual(client.get("/api/v1/me", headers=old_hdr).status_code, 401)
+            self.assertEqual(
+                client.get("/api/v1/me", headers={"Authorization": f"Bearer {new_token}"}).status_code,
+                200,
+            )
+
+            # 5. Brute-force login rate limiting (5 failures -> 6th blocked with 429)
+            for _ in range(5):
+                r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "WrongPassword1"})
+                self.assertEqual(r.status_code, 401)
+            blocked = client.post("/api/v1/auth/login", json={"username": "admin", "password": "NewStrongPass99"})
+            self.assertEqual(blocked.status_code, 429)
+            self.assertIn("retry-after", blocked.headers)
 
 
 if __name__ == "__main__":

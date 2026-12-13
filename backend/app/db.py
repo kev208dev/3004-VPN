@@ -46,6 +46,7 @@ class ControlPlaneDB:
                     password_hash TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'member',
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    token_version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
 
@@ -84,6 +85,7 @@ class ControlPlaneDB:
                     platform TEXT NOT NULL DEFAULT 'other',
                     assigned_ip TEXT NOT NULL,
                     public_key TEXT NOT NULL,
+                    preshared_key TEXT NOT NULL DEFAULT '',
                     mode TEXT NOT NULL DEFAULT 'full',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -93,6 +95,13 @@ class ControlPlaneDB:
                 );
                 """
             )
+            # Seamless migration for existing installations created before token_version / preshared_key
+            user_cols = {row["name"] for row in c.execute("PRAGMA table_info(users)")}
+            if "token_version" not in user_cols:
+                c.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+            dev_cols = {row["name"] for row in c.execute("PRAGMA table_info(devices)")}
+            if "preshared_key" not in dev_cols:
+                c.execute("ALTER TABLE devices ADD COLUMN preshared_key TEXT NOT NULL DEFAULT ''")
 
     def _seed_local_node(self) -> None:
         node_cfg_path = Path(os.environ.get("VPN3004_NODE_JSON", "/opt/3004-vpn/node.json"))

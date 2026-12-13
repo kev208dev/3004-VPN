@@ -140,7 +140,14 @@ async function requestJson<T>(
     let detail = `서버 오류 (HTTP ${res.status})`;
     try {
       const errBody = await res.json();
-      if (errBody?.detail) detail = String(errBody.detail);
+      if (typeof errBody?.detail === 'string') {
+        detail = errBody.detail;
+      } else if (Array.isArray(errBody?.detail) && errBody.detail.length > 0) {
+        const firstMsg = errBody.detail[0]?.msg;
+        if (typeof firstMsg === 'string') {
+          detail = firstMsg.replace(/^Value error,\s*/i, '');
+        }
+      }
     } catch {
       // ignore
     }
@@ -222,7 +229,7 @@ export const apiClient = {
     currentPassword: string,
     newPassword: string
   ) =>
-    requestJson<{ ok: boolean }>(
+    requestJson<{ ok: boolean; access_token?: string }>(
       baseUrl,
       '/api/v1/auth/change-password',
       {

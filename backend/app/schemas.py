@@ -1,19 +1,59 @@
 """Pydantic request and response schemas for 3004-VPN API."""
 from __future__ import annotations
 
+import base64
+import ipaddress
+import re
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .auth import PASSWORD_MIN_LENGTH, validate_password_strength
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+
+
+def _validate_single_line_text(value: str, field_label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_label} 값을 입력해 주세요.")
+    if _CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError(f"{field_label}에 줄바꿈이나 제어 문자를 포함할 수 없습니다.")
+    return cleaned
+
+
+def _validate_wg_public_key(value: str) -> str:
+    cleaned = value.strip()
+    if not _WG_KEY_RE.match(cleaned):
+        raise ValueError("유효하지 않은 WireGuard 공개키 형식입니다.")
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise ValueError("유효하지 않은 WireGuard 공개키 형식입니다.") from exc
+    if len(raw) != 32:
+        raise ValueError("유효하지 않은 WireGuard 공개키 길이입니다.")
+    return cleaned
 
 
 class BootstrapRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, v: str) -> str:
+        return validate_password_strength(v)
 
 
 class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., max_length=128)
     invite_code: str = Field(..., min_length=4, max_length=32)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, v: str) -> str:
+        return validate_password_strength(v)
 
 
 class LoginRequest(BaseModel):
@@ -23,7 +63,16 @@ class LoginRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
-    new_password: str = Field(..., min_length=6, max_length=128)
+    new_password: str = Field(..., max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, v: str) -> str:
+        return validate_password_strength(v)
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
 
 
 class UpdateUserRoleRequest(BaseModel):
@@ -64,6 +113,18 @@ class ConnectRequest(BaseModel):
     mode: Literal["full", "split"] = "full"
     client_public_key: str | None = None
 
+    @field_validator("device_name")
+    @classmethod
+    def _check_device_name(cls, v: str) -> str:
+        return _validate_single_line_text(v, "기기 이름")
+
+    @field_validator("client_public_key")
+    @classmethod
+    def _check_client_public_key(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return _validate_wg_public_key(v)
+
 
 class ConnectResponse(BaseModel):
     device_id: int
@@ -77,6 +138,7 @@ class ConnectResponse(BaseModel):
     allowed_ips: str
     client_private_key: str | None = None
     client_public_key: str
+    preshared_key: str | None = None
     config: str
 
 
@@ -102,7 +164,39 @@ class AgentSyncPeerRequest(BaseModel):
     public_key: str
     assigned_ip: str
     device_label: str
+    preshared_key: str | None = None
+
+    @field_validator("public_key")
+    @classmethod
+    def _check_public_key(cls, v: str) -> str:
+        return _validate_wg_public_key(v)
+
+    @field_validator("preshared_key")
+    @classmethod
+    def _check_preshared_key(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return _validate_wg_public_key(v)
+
+    @field_validator("assigned_ip")
+    @classmethod
+    def _check_assigned_ip(cls, v: str) -> str:
+        try:
+            ipaddress.IPv4Address(v.strip())
+        except Exception as exc:
+            raise ValueError("유효하지 않은 IPv4 주소입니다.") from exc
+        return v.strip()
+
+    @field_validator("device_label")
+    @classmethod
+    def _check_device_label(cls, v: str) -> str:
+        return _validate_single_line_text(v, "기기 라벨")
 
 
 class AgentRemovePeerRequest(BaseModel):
     public_key: str
+
+    @field_validator("public_key")
+    @classmethod
+    def _check_public_key(cls, v: str) -> str:
+        return _validate_wg_public_key(v)

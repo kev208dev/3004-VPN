@@ -14,6 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Re
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import (
+    InMemoryRateLimiter,
     create_jwt,
     decode_jwt,
     generate_invite_code,
@@ -32,6 +33,7 @@ from .schemas import (
     ConnectResponse,
     CreateInviteRequest,
     CreateNodeRequest,
+    DeleteAccountRequest,
     LoginRequest,
     NodeOut,
     RegisterRequest,
@@ -46,7 +48,7 @@ def _default_data_dir() -> Path:
     if env_dir:
         return Path(env_dir)
     sys_dir = Path("/opt/3004-vpn/data")
-    if os.geteuid() == 0 or os.access("/opt", os.W_OK):
+    if getattr(os, "geteuid", lambda: -1)() == 0 or os.access("/opt", os.W_OK):
         return sys_dir
     return Path(__file__).resolve().parent.parent / "data"
 
@@ -60,23 +62,68 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         wg_conf_path=wg_conf_path,
     )
 
+    enable_docs = os.environ.get("VPN3004_ENABLE_DOCS") == "1"
     app = FastAPI(
         title="삼천포(3004) VPN Control Plane API",
         version="1.0.0",
         description="Multi-node WireGuard VPN Backend for Windows, macOS, Android, and iOS clients",
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
     )
 
+    cors_env = os.environ.get("VPN3004_CORS_ORIGINS", "*").strip()
+    allowed_origins = [o.strip() for o in cors_env.split(",") if o.strip()] or ["*"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "X-Node-Secret"],
     )
 
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/v1/auth/") or request.url.path == "/api/v1/connect":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    rate_limiter = InMemoryRateLimiter()
     app.state.db = db
     app.state.jwt_secret = jwt_secret
     app.state.wg_driver = wg_driver
+    app.state.rate_limiter = rate_limiter
+
+    def _client_ip(request: Request) -> str:
+        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return request.client.host if request.client else "unknown"
+
+    def _format_wait(seconds: int) -> str:
+        if seconds >= 60:
+            mins = (seconds + 59) // 60
+            return f"약 {mins}분"
+        return f"{seconds}초"
+
+    def _check_rate_limit(key: str, limit: int, window_sec: int, action: str) -> None:
+        wait = rate_limiter.retry_after(key, limit, window_sec)
+        if wait is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"{action} 시도가 너무 많습니다. {_format_wait(wait)} 후 다시 시도해 주세요.",
+                headers={"Retry-After": str(wait)},
+            )
+
+    def _issue_user_token(row: Any) -> str:
+        return create_jwt(
+            {"sub": row["id"], "role": row["role"], "tv": int(row["token_version"])},
+            jwt_secret,
+        )
 
     def _row_to_user(row: Any) -> UserOut:
         return UserOut(
@@ -100,6 +147,12 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             row = c.execute("SELECT * FROM users WHERE id = ?", (payload.get("sub"),)).fetchone()
             if not row or not row["enabled"]:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="비활성화되었거나 존재하지 않는 계정입니다.")
+            token_ver = int(payload.get("tv", 1))
+            if token_ver != int(row["token_version"]):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="비밀번호 또는 보안 설정이 변경되어 세션이 만료되었습니다. 다시 로그인해 주세요.",
+                )
             return dict(row)
 
     def require_admin(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
@@ -114,7 +167,10 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.get("/")
     def index() -> dict[str, str]:
-        return {"service": "삼천포(3004) VPN API", "version": "1.0.0", "docs": "/docs"}
+        info = {"service": "삼천포(3004) VPN API", "version": "1.0.0"}
+        if enable_docs:
+            info["docs"] = "/docs"
+        return info
 
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:
@@ -138,7 +194,10 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         return {"ip": ip}
 
     @app.post("/api/v1/auth/bootstrap", response_model=AuthResponse)
-    def bootstrap_admin(req: BootstrapRequest) -> AuthResponse:
+    def bootstrap_admin(req: BootstrapRequest, request: Request) -> AuthResponse:
+        ip = _client_ip(request)
+        _check_rate_limit(f"bootstrap:{ip}", limit=5, window_sec=600, action="초기 관리자 설정")
+        rate_limiter.record(f"bootstrap:{ip}", window_sec=600)
         with db.conn() as c:
             cnt = c.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
             if cnt > 0:
@@ -149,11 +208,14 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                 (req.username, hash_password(req.password), now),
             )
             row = c.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
-        token = create_jwt({"sub": row["id"], "role": row["role"]}, jwt_secret)
+        token = _issue_user_token(row)
         return AuthResponse(access_token=token, user=_row_to_user(row))
 
     @app.post("/api/v1/auth/register", response_model=AuthResponse)
-    def register(req: RegisterRequest) -> AuthResponse:
+    def register(req: RegisterRequest, request: Request) -> AuthResponse:
+        ip = _client_ip(request)
+        _check_rate_limit(f"register:{ip}", limit=5, window_sec=600, action="회원가입")
+        rate_limiter.record(f"register:{ip}", window_sec=600)
         code = req.invite_code.strip().upper()
         with db.conn() as c:
             inv = c.execute("SELECT * FROM invites WHERE code = ?", (code,)).fetchone()
@@ -170,28 +232,49 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             c.execute("UPDATE invites SET used_count = used_count + 1 WHERE id = ?", (inv["id"],))
             row = c.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
 
-        token = create_jwt({"sub": row["id"], "role": row["role"]}, jwt_secret)
+        token = _issue_user_token(row)
         return AuthResponse(access_token=token, user=_row_to_user(row))
 
     @app.post("/api/v1/auth/login", response_model=AuthResponse)
-    def login(req: LoginRequest) -> AuthResponse:
+    def login(req: LoginRequest, request: Request) -> AuthResponse:
+        ip = _client_ip(request)
+        acct_key = f"login:{ip}:{req.username.strip().lower()}"
+        ip_key = f"login-ip:{ip}"
+        _check_rate_limit(acct_key, limit=5, window_sec=300, action="로그인")
+        _check_rate_limit(ip_key, limit=20, window_sec=300, action="로그인")
+
         with db.conn() as c:
             row = c.execute("SELECT * FROM users WHERE username = ?", (req.username,)).fetchone()
         if not row or not verify_password(req.password, row["password_hash"]):
+            rate_limiter.record(acct_key, window_sec=300)
+            rate_limiter.record(ip_key, window_sec=300)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="아이디 또는 비밀번호가 올바르지 않습니다.")
         if not row["enabled"]:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="관리자에 의해 정지된 계정입니다.")
 
-        token = create_jwt({"sub": row["id"], "role": row["role"]}, jwt_secret)
+        rate_limiter.reset(acct_key)
+        token = _issue_user_token(row)
         return AuthResponse(access_token=token, user=_row_to_user(row))
 
     @app.post("/api/v1/auth/change-password")
-    def change_password(req: ChangePasswordRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, bool]:
+    def change_password(
+        req: ChangePasswordRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        pw_key = f"chgpw:{user['id']}"
+        _check_rate_limit(pw_key, limit=5, window_sec=600, action="비밀번호 변경")
         if not verify_password(req.current_password, user["password_hash"]):
+            rate_limiter.record(pw_key, window_sec=600)
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="현재 비밀번호가 일치하지 않습니다.")
+        rate_limiter.reset(pw_key)
         with db.conn() as c:
-            c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(req.new_password), user["id"]))
-        return {"ok": True}
+            c.execute(
+                "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
+                (hash_password(req.new_password), user["id"]),
+            )
+            row = c.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        new_token = _issue_user_token(row)
+        return {"ok": True, "access_token": new_token}
 
     @app.get("/api/v1/me")
     def get_me(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
@@ -205,6 +288,74 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                 )
             ]
         return {"user": _row_to_user(user), "devices": devices}
+
+    def _perform_delete_account(
+        req: DeleteAccountRequest,
+        user: dict[str, Any],
+    ) -> dict[str, Any]:
+        del_key = f"delacct:{user['id']}"
+        _check_rate_limit(del_key, limit=5, window_sec=600, action="계정 삭제")
+        if not verify_password(req.password, user["password_hash"]):
+            rate_limiter.record(del_key, window_sec=600)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="비밀번호가 일치하지 않습니다.",
+            )
+        rate_limiter.reset(del_key)
+
+        with db.conn() as c:
+            if user["role"] == "admin":
+                other_users = c.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+                    (user["id"],),
+                ).fetchone()["cnt"]
+                other_admins = c.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?",
+                    (user["id"],),
+                ).fetchone()["cnt"]
+                if other_users > 0 and other_admins == 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="다른 사용자가 남아 있어 마지막 관리자 계정은 삭제할 수 없습니다. 먼저 다른 계정에 관리자 권한을 부여해 주세요.",
+                    )
+
+            dev_rows = c.execute(
+                """
+                SELECT d.public_key, n.is_local, n.agent_url, n.agent_secret
+                FROM devices d
+                JOIN nodes n ON n.id = d.node_id
+                WHERE d.user_id = ?
+                """,
+                (user["id"],),
+            ).fetchall()
+
+            for row in dev_rows:
+                try:
+                    if row["is_local"]:
+                        wg_driver.remove_peer(row["public_key"])
+                    else:
+                        RemoteNodeAgentClient(row["agent_url"], row["agent_secret"]).remove_peer(row["public_key"])
+                except Exception:
+                    pass
+
+            c.execute("UPDATE invites SET created_by = NULL WHERE created_by = ?", (user["id"],))
+            c.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+
+        return {"deleted": True, "username": user["username"]}
+
+    @app.delete("/api/v1/me")
+    def delete_me(
+        req: DeleteAccountRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return _perform_delete_account(req, user)
+
+    @app.post("/api/v1/auth/delete-account")
+    def delete_account_post(
+        req: DeleteAccountRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return _perform_delete_account(req, user)
 
     @app.get("/api/v1/my-devices")
     def list_my_devices(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
@@ -296,7 +447,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         with db.conn() as c:
             rows = c.execute(
                 """
-                SELECT d.public_key, d.assigned_ip, d.device_name, u.username
+                SELECT d.public_key, d.preshared_key, d.assigned_ip, d.device_name, u.username
                 FROM devices d
                 JOIN users u ON u.id = d.user_id
                 JOIN nodes n ON n.id = d.node_id
@@ -307,6 +458,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         managed = [
             {
                 "public_key": r["public_key"],
+                "preshared_key": r["preshared_key"] or "",
                 "assigned_ip": r["assigned_ip"],
                 "label": f"{r['username']}:{r['device_name']}",
             }
@@ -352,6 +504,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
             assigned_ip = existing["assigned_ip"] if existing else _allocate_ip_for_node(c, node)
             old_pub = existing["public_key"] if existing else None
+            psk = (existing["preshared_key"] if existing and existing["preshared_key"] else None) or wg_driver.generate_preshared_key()
 
             if req.client_public_key:
                 priv_key = None
@@ -362,7 +515,13 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             label = f"{user['username']}:{req.device_name}"
             if node["is_local"]:
                 # IMPORTANT: Never remove old_pub synchronously before the HTTP response is flushed over wg0!
-                wg_driver.upsert_peer(pub_key, assigned_ip, label=label, old_public_key=None)
+                wg_driver.upsert_peer(
+                    pub_key,
+                    assigned_ip,
+                    label=label,
+                    old_public_key=None,
+                    preshared_key=psk,
+                )
                 server_pub = wg_driver.get_server_public_key()
                 if old_pub and old_pub != pub_key:
                     def _deferred_remove(stale_key: str) -> None:
@@ -372,17 +531,23 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                     background_tasks.add_task(_deferred_remove, old_pub)
             else:
                 agent = RemoteNodeAgentClient(node["agent_url"], node["agent_secret"])
-                server_pub = agent.sync_peer(pub_key, assigned_ip, label=label, old_public_key=old_pub)
+                server_pub = agent.sync_peer(
+                    pub_key,
+                    assigned_ip,
+                    label=label,
+                    old_public_key=old_pub,
+                    preshared_key=psk,
+                )
 
             now = utc_now_iso()
             if existing:
                 c.execute(
                     """
                     UPDATE devices
-                    SET device_name = ?, platform = ?, public_key = ?, mode = ?, updated_at = ?
+                    SET device_name = ?, platform = ?, public_key = ?, preshared_key = ?, mode = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (req.device_name, req.platform, pub_key, req.mode, now, existing["id"]),
+                    (req.device_name, req.platform, pub_key, psk, req.mode, now, existing["id"]),
                 )
                 device_id = existing["id"]
             else:
@@ -390,8 +555,8 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                     """
                     INSERT INTO devices (
                         user_id, node_id, device_uid, device_name, platform,
-                        assigned_ip, public_key, mode, enabled, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        assigned_ip, public_key, preshared_key, mode, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         user["id"],
@@ -401,6 +566,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                         req.platform,
                         assigned_ip,
                         pub_key,
+                        psk,
                         req.mode,
                         now,
                         now,
@@ -408,7 +574,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                 )
                 device_id = int(cur.lastrowid)
 
-        allowed_ips = "0.0.0.0/0" if req.mode == "full" else node["subnet"]
+        allowed_ips = "0.0.0.0/0, ::/0" if req.mode == "full" else node["subnet"]
         dns_line = f"DNS = {node['dns']}\n" if req.mode == "full" else ""
         priv_placeholder = priv_key or "<CLIENT_LOCAL_PRIVATE_KEY>"
         config_text = (
@@ -419,6 +585,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             f"{dns_line}\n"
             f"[Peer]\n"
             f"PublicKey = {server_pub}\n"
+            f"PresharedKey = {psk}\n"
             f"Endpoint = {node['endpoint']}\n"
             f"AllowedIPs = {allowed_ips}\n"
             f"PersistentKeepalive = 25\n"
@@ -435,6 +602,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             allowed_ips=allowed_ips,
             client_private_key=priv_key,
             client_public_key=pub_key,
+            preshared_key=psk,
             config=config_text,
         )
 
@@ -629,15 +797,16 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
             new_enabled = 0 if row["enabled"] else 1
             label = f"{row['username']}:{row['device_name']}"
+            psk = row["preshared_key"] or None
             if row["is_local"]:
                 if new_enabled:
-                    wg_driver.upsert_peer(row["public_key"], row["assigned_ip"], label=label)
+                    wg_driver.upsert_peer(row["public_key"], row["assigned_ip"], label=label, preshared_key=psk)
                 else:
                     wg_driver.remove_peer(row["public_key"])
             else:
                 agent = RemoteNodeAgentClient(row["agent_url"], row["agent_secret"])
                 if new_enabled:
-                    agent.sync_peer(row["public_key"], row["assigned_ip"], label=label)
+                    agent.sync_peer(row["public_key"], row["assigned_ip"], label=label, preshared_key=psk)
                 else:
                     agent.remove_peer(row["public_key"])
 
@@ -707,7 +876,12 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.post("/agent/v1/peers/sync", dependencies=[Depends(verify_agent_secret)])
     def agent_sync_peer(req: AgentSyncPeerRequest) -> dict[str, str]:
-        wg_driver.upsert_peer(req.public_key, req.assigned_ip, label=req.device_label)
+        wg_driver.upsert_peer(
+            req.public_key,
+            req.assigned_ip,
+            label=req.device_label,
+            preshared_key=req.preshared_key,
+        )
         return {"status": "ok", "server_public_key": wg_driver.get_server_public_key()}
 
     @app.post("/agent/v1/peers/remove", dependencies=[Depends(verify_agent_secret)])

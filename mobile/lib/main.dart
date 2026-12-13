@@ -10,6 +10,7 @@ import 'package:wireguard_flutter/wireguard_flutter.dart';
 
 import 'models/vpn_models.dart';
 import 'services/api_service.dart';
+import 'services/secure_store.dart';
 import 'services/vpn_engine.dart';
 
 void main() {
@@ -37,6 +38,85 @@ const _monoStyle = TextStyle(
   fontFamily: 'monospace',
   fontFeatures: [FontFeature.tabularFigures()],
 );
+
+const String privacyPolicyUrl = 'https://kev208dev.github.io/3004-VPN/privacy.html';
+
+Future<void> showPrivacyPolicyDialog(BuildContext context) async {
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: _bgSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: _borderStrong),
+      ),
+      title: const Text('개인정보처리방침', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+      content: SizedBox(
+        width: 360,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '3004 VPN은 사용자가 직접 운영하는 프라이빗 WireGuard VPN 서버에 연결하는 클라이언트입니다.',
+                style: TextStyle(fontSize: 13, color: _textSecondary, height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              const Text('1. 수집하는 정보', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              const Text(
+                '• 계정 식별 정보: 아이디 및 암호화된 비밀번호 해시(PBKDF2-SHA256)\n'
+                '• 기기 연결 정보: 기기 이름, 플랫폼, WireGuard 공개키 및 내부 가상 IP\n'
+                '• 수집하지 않는 정보: 방문 기록, DNS 쿼리, 트래픽 내용, 위치 정보, 광고 식별자(IDFA/ADID)',
+                style: TextStyle(fontSize: 12.5, color: _textSecondary, height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              const Text('2. 보관 및 제3자 제공', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              const Text(
+                '모든 데이터는 사용자가 연결한 프라이빗 컨트롤 서버에만 저장되며, 제3자에게 제공·판매하지 않습니다. 광고 또는 외부 추적 SDK를 포함하지 않습니다.',
+                style: TextStyle(fontSize: 12.5, color: _textSecondary, height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              const Text('3. 데이터 및 계정 삭제', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              const Text(
+                '내 기기 탭에서 개별 기기를 삭제하거나, 설정 > 계정 영구 삭제에서 계정과 모든 기기·키 데이터를 즉시 삭제할 수 있습니다.',
+                style: TextStyle(fontSize: 12.5, color: _textSecondary, height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              const Text('공식 개인정보처리방침 URL', style: TextStyle(fontSize: 12, color: _textMuted)),
+              const SizedBox(height: 4),
+              SelectableText(
+                privacyPolicyUrl,
+                style: _monoStyle.copyWith(fontSize: 11.5, color: const Color(0xFF93C5FD)),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () async {
+            await Clipboard.setData(const ClipboardData(text: privacyPolicyUrl));
+            if (ctx.mounted) {
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(content: Text('개인정보처리방침 URL이 복사되었습니다.')),
+              );
+            }
+          },
+          child: const Text('URL 복사'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          style: FilledButton.styleFrom(backgroundColor: _textPrimary, foregroundColor: _bgCanvas),
+          child: const Text('닫기'),
+        ),
+      ],
+    ),
+  );
+}
 
 class Vpn3004App extends StatelessWidget {
   const Vpn3004App({super.key});
@@ -158,7 +238,7 @@ class _RootShellState extends State<RootShell> {
   Future<void> _restoreSession() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString('api_url') ?? 'http://10.77.0.1:8000';
-    final savedToken = prefs.getString('auth_token');
+    final savedToken = await SecureStore.readAuthToken(prefs);
     var uid = prefs.getString('device_uid');
     if (uid == null || uid.isEmpty) {
       final rand = Random.secure();
@@ -183,7 +263,7 @@ class _RootShellState extends State<RootShell> {
           break;
         } on ApiException catch (e) {
           if (e.statusCode == 401 || e.statusCode == 403) {
-            await prefs.remove('auth_token');
+            await SecureStore.deleteAuthToken(prefs);
             break;
           }
           if (attempt == 0) {
@@ -202,7 +282,7 @@ class _RootShellState extends State<RootShell> {
   Future<void> _onAuthenticated(String apiUrl, String token, UserProfile user) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('api_url', apiUrl);
-    await prefs.setString('auth_token', token);
+    await SecureStore.writeAuthToken(token, prefs);
     setState(() {
       _apiUrl = apiUrl;
       _api = ApiService(baseUrl: apiUrl, token: token);
@@ -215,8 +295,23 @@ class _RootShellState extends State<RootShell> {
       await _vpnEngine.stopTunnel();
     } catch (_) {}
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('auth_token');
+    await SecureStore.deleteAuthToken(prefs);
     if (mounted) setState(() => _user = null);
+  }
+
+  Future<void> _onAccountDeleted() async {
+    try {
+      await _vpnEngine.stopTunnel();
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await SecureStore.clearAll(prefs);
+    await prefs.remove('device_uid');
+    if (mounted) {
+      setState(() => _user = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('계정과 등록된 모든 기기 데이터가 영구 삭제되었습니다.')),
+      );
+    }
   }
 
   Future<void> _updateAutoReconnect(bool val) async {
@@ -259,6 +354,7 @@ class _RootShellState extends State<RootShell> {
       onToggleAutoReconnect: _updateAutoReconnect,
       onChangeTunnelMode: _updateTunnelMode,
       onLogout: _logout,
+      onAccountDeleted: _onAccountDeleted,
     );
   }
 }
@@ -374,6 +470,15 @@ class _AuthScreenState extends State<AuthScreen> {
       if (username.isEmpty || password.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('아이디와 비밀번호를 입력해 주세요.')),
+        );
+        return;
+      }
+      if ((_bootstrapRequired || _registerMode) &&
+          (password.length < 10 ||
+              !RegExp(r'[A-Za-z]').hasMatch(password) ||
+              !RegExp(r'\d').hasMatch(password))) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('비밀번호는 10자 이상이며 영문과 숫자를 모두 포함해야 합니다.')),
         );
         return;
       }
@@ -542,6 +647,22 @@ class _AuthScreenState extends State<AuthScreen> {
                             ),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 14),
+                      Center(
+                        child: TextButton(
+                          onPressed: () => showPrivacyPolicyDialog(context),
+                          style: TextButton.styleFrom(
+                            foregroundColor: _textMuted,
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text(
+                            '개인정보처리방침 (Privacy Policy)',
+                            style: TextStyle(fontSize: 11.5, decoration: TextDecoration.underline),
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -720,7 +841,19 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
         _inputField('아이디', _userCtrl),
         const SizedBox(height: 12),
-        _inputField('비밀번호', _passCtrl, obscure: true),
+        _inputField(
+          '비밀번호',
+          _passCtrl,
+          obscure: true,
+          hint: (_bootstrapRequired || _registerMode) ? '10자 이상 (영문 + 숫자 포함)' : null,
+        ),
+        if (_bootstrapRequired || _registerMode) ...[
+          const SizedBox(height: 6),
+          const Text(
+            '보안을 위해 10자 이상, 영문과 숫자를 모두 포함해 주세요.',
+            style: TextStyle(fontSize: 11.5, color: _textMuted),
+          ),
+        ],
         if (_registerMode && !_bootstrapRequired) ...[
           const SizedBox(height: 12),
           _inputField('초대코드', _inviteCtrl, mono: true, hint: '3004-XXXX-XXXX'),
@@ -832,6 +965,7 @@ class MainWorkspace extends StatefulWidget {
   final Future<void> Function(bool) onToggleAutoReconnect;
   final Future<void> Function(String) onChangeTunnelMode;
   final Future<void> Function() onLogout;
+  final Future<void> Function() onAccountDeleted;
 
   const MainWorkspace({
     super.key,
@@ -845,6 +979,7 @@ class MainWorkspace extends StatefulWidget {
     required this.onToggleAutoReconnect,
     required this.onChangeTunnelMode,
     required this.onLogout,
+    required this.onAccountDeleted,
   });
 
   @override
@@ -999,13 +1134,16 @@ class _MainWorkspaceState extends State<MainWorkspace> {
     setState(() => _isBusy = true);
     try {
       final plat = (!kIsWeb && Platform.isIOS) ? 'ios' : 'android';
-      final issued = await widget.api.requestConnect(
+      final localKeys = await SecureStore.getOrCreateWireGuardKeypair();
+      final issuedRaw = await widget.api.requestConnect(
         nodeId: node.id,
         deviceUid: widget.deviceUid,
         deviceName: widget.deviceName,
         platform: plat,
         mode: widget.tunnelMode,
+        clientPublicKey: localKeys.publicKey,
       );
+      final issued = issuedRaw.withLocalPrivateKey(localKeys.privateKey);
       _session = issued;
       try {
         await widget.vpnEngine.startTunnel(issued);
@@ -1676,8 +1814,130 @@ class _MainWorkspaceState extends State<MainWorkspace> {
             ],
           ),
         ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+            color: _bgSurface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: _borderSubtle),
+          ),
+          child: Column(
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('개인정보처리방침', style: TextStyle(fontSize: 13.5)),
+                subtitle: const Text('데이터 수집·보관 및 무로그 정책 확인', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                trailing: const Icon(Icons.chevron_right_rounded, size: 18, color: _textSecondary),
+                onTap: () => showPrivacyPolicyDialog(context),
+              ),
+              const Divider(color: _borderSubtle, height: 1),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('계정 영구 삭제', style: TextStyle(fontSize: 13.5, color: Color(0xFFF87171))),
+                subtitle: const Text('계정, 등록된 기기 및 WireGuard 키를 모두 영구 삭제합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                trailing: const Icon(Icons.delete_forever_rounded, size: 18, color: Color(0xFFF87171)),
+                onTap: _showDeleteAccountDialog,
+              ),
+            ],
+          ),
+        ),
       ],
     );
+  }
+
+  Future<void> _showDeleteAccountDialog() async {
+    final passCtrl = TextEditingController();
+    String? errorMsg;
+    bool deleting = false;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: _bgSurface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: _borderStrong),
+          ),
+          title: const Text('계정 영구 삭제', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: Color(0xFFF87171))),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '${widget.user.username} 계정과 연결된 모든 기기 및 WireGuard 키가 서버에서 즉시 삭제되며 복구할 수 없습니다.\n계속하려면 현재 비밀번호를 입력해 주세요.',
+                style: const TextStyle(fontSize: 12.5, color: _textSecondary, height: 1.5),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: passCtrl,
+                obscureText: true,
+                enabled: !deleting,
+                style: const TextStyle(fontSize: 13.5),
+                decoration: InputDecoration(
+                  hintText: '현재 비밀번호',
+                  isDense: true,
+                  filled: true,
+                  fillColor: _bgCanvas,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: const BorderSide(color: _borderSubtle),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: const BorderSide(color: _borderStrong),
+                  ),
+                ),
+              ),
+              if (errorMsg != null) ...[
+                const SizedBox(height: 10),
+                Text(errorMsg!, style: const TextStyle(fontSize: 12, color: Color(0xFFFCA5A5))),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: deleting ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('취소'),
+            ),
+            FilledButton(
+              onPressed: deleting
+                  ? null
+                  : () async {
+                      final pw = passCtrl.text;
+                      if (pw.isEmpty) {
+                        setDialogState(() => errorMsg = '현재 비밀번호를 입력해 주세요.');
+                        return;
+                      }
+                      setDialogState(() {
+                        deleting = true;
+                        errorMsg = null;
+                      });
+                      try {
+                        await widget.api.deleteAccount(password: pw);
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                        await widget.onAccountDeleted();
+                      } catch (e) {
+                        setDialogState(() {
+                          deleting = false;
+                          errorMsg = e.toString();
+                        });
+                      }
+                    },
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+              ),
+              child: Text(deleting ? '삭제 중...' : '영구 삭제'),
+            ),
+          ],
+        ),
+      ),
+    );
+    passCtrl.dispose();
   }
 
   Widget _regionPill(String code) {

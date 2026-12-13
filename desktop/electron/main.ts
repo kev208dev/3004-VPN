@@ -7,6 +7,7 @@ import {
   nativeImage,
   dialog,
   shell,
+  safeStorage,
 } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -260,6 +261,43 @@ function generateClientX25519Keypair(): { clientPrivateKey: string; clientPublic
   return { clientPrivateKey: rawPriv, clientPublicKey: rawPub };
 }
 
+const SECRET_PREFIX = 'enc:v1:';
+
+function encryptSecret(plain: string | null | undefined): string | null | undefined {
+  if (!plain) return plain;
+  if (plain.startsWith(SECRET_PREFIX)) return plain;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return SECRET_PREFIX + safeStorage.encryptString(plain).toString('base64');
+    }
+  } catch {
+    // Fallback if OS keychain/DPAPI is unavailable
+  }
+  return plain;
+}
+
+function decryptSecret(stored: string | null | undefined): {
+  value: string | null | undefined;
+  needsMigration: boolean;
+} {
+  if (!stored) return { value: stored, needsMigration: false };
+  if (stored.startsWith(SECRET_PREFIX)) {
+    try {
+      const buf = Buffer.from(stored.slice(SECRET_PREFIX.length), 'base64');
+      return { value: safeStorage.decryptString(buf), needsMigration: false };
+    } catch {
+      return { value: null, needsMigration: true };
+    }
+  }
+  let canEncrypt = false;
+  try {
+    canEncrypt = safeStorage.isEncryptionAvailable();
+  } catch {
+    canEncrypt = false;
+  }
+  return { value: stored, needsMigration: canEncrypt };
+}
+
 function loadSettings(): PersistedSettings {
   const file = getSettingsPath();
   const defaultUid = `desk-${crypto.randomBytes(6).toString('hex')}`;
@@ -277,10 +315,20 @@ function loadSettings(): PersistedSettings {
     if (fs.existsSync(file)) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<PersistedSettings>;
       const merged: PersistedSettings = { ...defaults, ...parsed };
+
+      const decToken = decryptSecret(merged.token);
+      const decPriv = decryptSecret(merged.clientPrivateKey);
+      merged.token = decToken.value ?? null;
+      merged.clientPrivateKey = decPriv.value ?? undefined;
+
+      let dirty = decToken.needsMigration || decPriv.needsMigration;
       if (!merged.clientPrivateKey || !merged.clientPublicKey) {
         const kp = generateClientX25519Keypair();
         merged.clientPrivateKey = kp.clientPrivateKey;
         merged.clientPublicKey = kp.clientPublicKey;
+        dirty = true;
+      }
+      if (dirty) {
         saveSettings(merged);
       }
       return merged;
@@ -296,7 +344,12 @@ function loadSettings(): PersistedSettings {
 function saveSettings(next: PersistedSettings): void {
   const dir = path.dirname(getSettingsPath());
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), { mode: 0o600 });
+  const toPersist: PersistedSettings = {
+    ...next,
+    token: encryptSecret(next.token) ?? null,
+    clientPrivateKey: encryptSecret(next.clientPrivateKey) ?? undefined,
+  };
+  fs.writeFileSync(getSettingsPath(), JSON.stringify(toPersist, null, 2), { mode: 0o600 });
 }
 
 let cachedTrayLogo: Electron.NativeImage | null = null;
@@ -527,7 +580,7 @@ function broadcastState(): void {
 
 const MAC_HELPER_PATH = '/usr/local/libexec/vpn3004-helper';
 const MAC_BUNDLED_WG_INSTALL_DIR = '/usr/local/libexec/vpn3004-wg';
-const MAC_HELPER_VERSION = 'v6';
+const MAC_HELPER_VERSION = 'v7';
 const MAC_WARP_CLI = '/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli';
 const WIN_WARP_CLI = path.join(
   process.env['ProgramFiles'] || 'C:\\Program Files',
@@ -822,6 +875,8 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '  if [ ! -e /var/run/wireguard/wg3004.name ]; then',
     '    route -q -n delete -inet 0.0.0.0/1 >/dev/null 2>&1 || true',
     '    route -q -n delete -inet 128.0.0.0/1 >/dev/null 2>&1 || true',
+    '    route -q -n delete -inet6 ::/1 >/dev/null 2>&1 || true',
+    '    route -q -n delete -inet6 8000::/1 >/dev/null 2>&1 || true',
     '  fi',
     '}',
     '',
@@ -1456,11 +1511,23 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (!devUrl) {
+    mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+          ],
+        },
+      });
+    });
+  }
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {

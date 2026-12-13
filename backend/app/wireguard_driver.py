@@ -46,6 +46,11 @@ class LocalWireGuardDriver:
         pub = self._run(["wg", "pubkey"], input_text=priv)
         return priv, pub
 
+    def generate_preshared_key(self) -> str:
+        if self.mock_mode:
+            return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        return self._run(["wg", "genpsk"])
+
     def get_server_public_key(self) -> str:
         if self.mock_mode:
             return self._mock_server_pub
@@ -58,7 +63,14 @@ class LocalWireGuardDriver:
         text = self.wg_conf.read_text(encoding="utf-8")
         return set(re.findall(r"(?m)^\s*AllowedIPs\s*=\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", text))
 
-    def upsert_peer(self, public_key: str, assigned_ip: str, label: str, old_public_key: str | None = None) -> None:
+    def upsert_peer(
+        self,
+        public_key: str,
+        assigned_ip: str,
+        label: str,
+        old_public_key: str | None = None,
+        preshared_key: str | None = None,
+    ) -> None:
         if not self.mock_mode:
             if old_public_key and old_public_key != public_key:
                 subprocess.run(
@@ -66,7 +78,23 @@ class LocalWireGuardDriver:
                     check=False,
                     capture_output=True,
                 )
-            self._run(["wg", "set", self.interface, "peer", public_key, "allowed-ips", f"{assigned_ip}/32"])
+            if preshared_key:
+                self._run(
+                    [
+                        "wg",
+                        "set",
+                        self.interface,
+                        "peer",
+                        public_key,
+                        "preshared-key",
+                        "/dev/stdin",
+                        "allowed-ips",
+                        f"{assigned_ip}/32",
+                    ],
+                    input_text=preshared_key + "\n",
+                )
+            else:
+                self._run(["wg", "set", self.interface, "peer", public_key, "allowed-ips", f"{assigned_ip}/32"])
 
         if not self.wg_conf.exists():
             return
@@ -86,10 +114,13 @@ class LocalWireGuardDriver:
                 continue
             kept.append(blk.strip())
 
+        safe_label = re.sub(r"[\x00-\x1f\x7f]+", " ", label).strip()
+        psk_line = f"PresharedKey = {preshared_key}\n" if preshared_key else ""
         kept.append(
-            f"# 3004-managed: {label}\n"
+            f"# 3004-managed: {safe_label}\n"
             f"[Peer]\n"
             f"PublicKey = {public_key}\n"
+            f"{psk_line}"
             f"AllowedIPs = {assigned_ip}/32"
         )
         tmp = self.wg_conf.with_suffix(".conf.tmp")
@@ -190,10 +221,13 @@ class LocalWireGuardDriver:
 
             new_sections: list[str] = [interface_header]
             for p in managed_peers:
+                safe_label = re.sub(r"[\x00-\x1f\x7f]+", " ", p["label"]).strip()
+                psk_line = f"PresharedKey = {p['preshared_key']}\n" if p.get("preshared_key") else ""
                 new_sections.append(
-                    f"# 3004-managed: {p['label']}\n"
+                    f"# 3004-managed: {safe_label}\n"
                     f"[Peer]\n"
                     f"PublicKey = {p['public_key']}\n"
+                    f"{psk_line}"
                     f"AllowedIPs = {p['assigned_ip']}/32"
                 )
             tmp = self.wg_conf.with_suffix(".conf.tmp")
@@ -217,19 +251,39 @@ class LocalWireGuardDriver:
                         )
                         removed_live += 1
                 for p in managed_peers:
-                    subprocess.run(
-                        [
-                            "wg",
-                            "set",
-                            self.interface,
-                            "peer",
-                            p["public_key"],
-                            "allowed-ips",
-                            f"{p['assigned_ip']}/32",
-                        ],
-                        check=False,
-                        capture_output=True,
-                    )
+                    psk = p.get("preshared_key")
+                    if psk:
+                        subprocess.run(
+                            [
+                                "wg",
+                                "set",
+                                self.interface,
+                                "peer",
+                                p["public_key"],
+                                "preshared-key",
+                                "/dev/stdin",
+                                "allowed-ips",
+                                f"{p['assigned_ip']}/32",
+                            ],
+                            input=psk + "\n",
+                            text=True,
+                            check=False,
+                            capture_output=True,
+                        )
+                    else:
+                        subprocess.run(
+                            [
+                                "wg",
+                                "set",
+                                self.interface,
+                                "peer",
+                                p["public_key"],
+                                "allowed-ips",
+                                f"{p['assigned_ip']}/32",
+                            ],
+                            check=False,
+                            capture_output=True,
+                        )
             except Exception:
                 pass
 
@@ -277,7 +331,14 @@ class RemoteNodeAgentClient:
             resp.raise_for_status()
             return resp.json()
 
-    def sync_peer(self, public_key: str, assigned_ip: str, label: str, old_public_key: str | None = None) -> str:
+    def sync_peer(
+        self,
+        public_key: str,
+        assigned_ip: str,
+        label: str,
+        old_public_key: str | None = None,
+        preshared_key: str | None = None,
+    ) -> str:
         with httpx.Client(timeout=8.0) as client:
             if old_public_key and old_public_key != public_key:
                 client.post(
@@ -285,10 +346,17 @@ class RemoteNodeAgentClient:
                     headers=self.headers,
                     json={"public_key": old_public_key},
                 )
+            payload: dict[str, Any] = {
+                "public_key": public_key,
+                "assigned_ip": assigned_ip,
+                "device_label": label,
+            }
+            if preshared_key:
+                payload["preshared_key"] = preshared_key
             resp = client.post(
                 f"{self.base_url}/agent/v1/peers/sync",
                 headers=self.headers,
-                json={"public_key": public_key, "assigned_ip": assigned_ip, "device_label": label},
+                json=payload,
             )
             resp.raise_for_status()
             return resp.json()["server_public_key"]

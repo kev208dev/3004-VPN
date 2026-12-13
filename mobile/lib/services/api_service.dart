@@ -47,7 +47,17 @@ class ApiService {
     try {
       final decoded = jsonDecode(utf8.decode(res.bodyBytes));
       if (decoded is Map && decoded['detail'] != null) {
-        return decoded['detail'].toString();
+        final detail = decoded['detail'];
+        if (detail is String) {
+          return detail;
+        }
+        if (detail is List && detail.isNotEmpty) {
+          final first = detail.first;
+          if (first is Map && first['msg'] is String) {
+            return (first['msg'] as String).replaceFirst(RegExp(r'^Value error,\s*', caseSensitive: false), '');
+          }
+        }
+        return detail.toString();
       }
     } catch (_) {}
     return '서버 요청 실패 (HTTP ${res.statusCode})';
@@ -141,7 +151,7 @@ class ApiService {
     return (tk, UserProfile.fromJson(data['user'] as Map<String, dynamic>));
   }
 
-  Future<void> changePassword({
+  Future<String?> changePassword({
     required String currentPassword,
     required String newPassword,
   }) async {
@@ -158,6 +168,14 @@ class ApiService {
     if (res.statusCode != 200) {
       throw ApiException(_extractError(res));
     }
+    try {
+      final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      if (decoded is Map && decoded['access_token'] is String) {
+        token = decoded['access_token'] as String;
+        return token;
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<UserProfile> getMe() async {
@@ -188,18 +206,23 @@ class ApiService {
     required String deviceName,
     required String platform,
     required String mode,
+    String? clientPublicKey,
   }) async {
+    final payload = <String, dynamic>{
+      'node_id': nodeId,
+      'device_uid': deviceUid,
+      'device_name': deviceName,
+      'platform': platform,
+      'mode': mode,
+    };
+    if (clientPublicKey != null && clientPublicKey.isNotEmpty) {
+      payload['client_public_key'] = clientPublicKey;
+    }
     final res = await http
         .post(
           Uri.parse('$_cleanBase/api/v1/connect'),
           headers: _headers(auth: true),
-          body: jsonEncode({
-            'node_id': nodeId,
-            'device_uid': deviceUid,
-            'device_name': deviceName,
-            'platform': platform,
-            'mode': mode,
-          }),
+          body: jsonEncode(payload),
         )
         .timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) {
@@ -286,6 +309,30 @@ class ApiService {
     if (res.statusCode != 200) {
       throw ApiException(_extractError(res), statusCode: res.statusCode);
     }
+  }
+
+  Future<void> deleteAccount({required String password}) async {
+    final payload = jsonEncode({'password': password});
+    var res = await http
+        .delete(
+          Uri.parse('$_cleanBase/api/v1/me'),
+          headers: _headers(auth: true),
+          body: payload,
+        )
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 405 || res.statusCode == 404) {
+      res = await http
+          .post(
+            Uri.parse('$_cleanBase/api/v1/auth/delete-account'),
+            headers: _headers(auth: true),
+            body: payload,
+          )
+          .timeout(const Duration(seconds: 10));
+    }
+    if (res.statusCode != 200) {
+      throw ApiException(_extractError(res), statusCode: res.statusCode);
+    }
+    token = null;
   }
 
   // ---------------- Admin Methods ---------------- //

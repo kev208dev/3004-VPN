@@ -681,9 +681,16 @@ export const App: React.FC = () => {
     setTimeout(() => refreshPublicIp(settings.apiUrl), 1200);
   };
 
+  const isStrongPassword = (pw: string): boolean =>
+    pw.length >= 10 && /[A-Za-z]/.test(pw) && /\d/.test(pw);
+
   const runStep2Auth = async (): Promise<boolean> => {
     if (!username.trim() || !password) {
       setAuthError('아이디와 비밀번호를 모두 입력해 주세요.');
+      return false;
+    }
+    if ((bootstrapMode || authTab === 'register') && !isStrongPassword(password)) {
+      setAuthError('비밀번호는 10자 이상이며 영문과 숫자를 모두 포함해야 합니다.');
       return false;
     }
     if (!bootstrapMode && authTab === 'register' && !inviteCode.trim()) {
@@ -1131,6 +1138,11 @@ export const App: React.FC = () => {
                   type="password"
                   className="input"
                   value={password}
+                  placeholder={
+                    bootstrapMode || authTab === 'register'
+                      ? '10자 이상 (영문 + 숫자 포함)'
+                      : '비밀번호 입력'
+                  }
                   onChange={(e) => setPassword(e.target.value)}
                   onKeyDown={async (e) => {
                     if (e.key === 'Enter' && !authBusy) {
@@ -1139,6 +1151,11 @@ export const App: React.FC = () => {
                     }
                   }}
                 />
+                {(bootstrapMode || authTab === 'register') && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                    보안을 위해 10자 이상, 영문과 숫자를 모두 포함해 주세요.
+                  </div>
+                )}
               </div>
 
               {!bootstrapMode && authTab === 'register' && (
@@ -1928,7 +1945,9 @@ export const App: React.FC = () => {
 
                 <SpotlightCard className="panel-card" spotlightColor={spotlightAccent}>
                   <div className="section-title">계정 비밀번호 변경</div>
-                  <div className="section-desc">현재 로그인된 계정의 비밀번호를 갱신합니다.</div>
+                  <div className="section-desc">
+                    10자 이상(영문+숫자 포함)으로 설정하세요. 변경 시 보안을 위해 다른 기기의 로그인 세션이 해제됩니다.
+                  </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8 }}>
                     <input
                       type="password"
@@ -1940,7 +1959,7 @@ export const App: React.FC = () => {
                     <input
                       type="password"
                       className="input"
-                      placeholder="새 비밀번호 (6자 이상)"
+                      placeholder="새 비밀번호 (10자 이상, 영문+숫자)"
                       value={newPw}
                       onChange={(e) => setNewPw(e.target.value)}
                     />
@@ -1949,21 +1968,24 @@ export const App: React.FC = () => {
                       className="btn-subtle"
                       disabled={savingPw}
                       onClick={async () => {
-                        if (!settings.token || newPw.length < 6) {
-                          showToast('새 비밀번호는 6자 이상이어야 합니다.');
+                        if (!settings.token || !isStrongPassword(newPw)) {
+                          showToast('새 비밀번호는 10자 이상이며 영문과 숫자를 모두 포함해야 합니다.');
                           return;
                         }
                         setSavingPw(true);
                         try {
-                          await apiClient.changePassword(
+                          const res = await apiClient.changePassword(
                             settings.apiUrl,
                             settings.token,
                             curPw,
                             newPw
                           );
+                          if (res?.access_token) {
+                            await patchSettings({ token: res.access_token });
+                          }
                           setCurPw('');
                           setNewPw('');
-                          showToast('비밀번호가 변경되었습니다.');
+                          showToast('비밀번호가 변경되었습니다. 다른 기기의 로그인 세션은 해제되었습니다.');
                         } catch (err) {
                           showToast(err instanceof Error ? err.message : String(err));
                         } finally {
