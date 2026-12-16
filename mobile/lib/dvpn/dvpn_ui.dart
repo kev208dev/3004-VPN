@@ -326,7 +326,7 @@ Future<void> showDvpnLedgerSheet(
                           controller: controller,
                           padding: const EdgeInsets.only(bottom: 24),
                           itemCount: shown.length,
-                          separatorBuilder: (_, __) => const Divider(color: _borderSubtle, height: 1),
+                          separatorBuilder: (_, _) => const Divider(color: _borderSubtle, height: 1),
                           itemBuilder: (_, i) {
                             final e = shown[i];
                             final c = _ledgerColor(e.kind);
