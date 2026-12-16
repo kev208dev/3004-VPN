@@ -14,7 +14,6 @@ import ElectricLogo from './components/ElectricLogo';
 import ShinyText from './components/ShinyText';
 import SpotlightCard from './components/SpotlightCard';
 import SpringNav from './components/SpringNav';
-import StarBorder from './components/StarBorder';
 import Stepper, { Step } from './components/Stepper';
 import {
   ArrowDownIcon,
@@ -40,6 +39,24 @@ import {
 const POWER_ELECTRIC_SVG = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><path d="M91 34 A38 38 0 1 1 37 34" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round"/><line x1="64" y1="18" x2="64" y2="58" stroke="#fff" stroke-width="11" stroke-linecap="round"/></svg>'
 )}`;
+import {
+  DepletedDialog,
+  DvpnMark,
+  DvpnPreviewBar,
+  EmptyP2pState,
+  LedgerModal,
+  LowBalanceBanner,
+  NodeFilterChips,
+  NodeQualityMeta,
+  PointsBadge,
+  ProviderCard,
+  ProviderSafetyModal,
+  ProtectionHookNote,
+  SessionUsage,
+} from './dvpn/components';
+import { buildDvpnNodes, MOCK_P2P_NODES } from './dvpn/mock';
+import { LOW_BALANCE_THRESHOLD, NodeFilter } from './dvpn/types';
+import { useDvpn } from './dvpn/useDvpn';
 import {
   AdminOverview,
   AppUpdateState,
@@ -112,6 +129,23 @@ const SwitchToggle: React.FC<{ checked: boolean; onChange: (next: boolean) => vo
   </button>
 );
 
+/**
+ * 개발 모드 전용 UI 미리보기: http://localhost:5173/?preview=1
+ * 서버/로그인 없이 가짜 사용자·노드로 홈 화면을 엽니다. 릴리스 빌드(DEV=false)에서는 항상 false.
+ */
+const PREVIEW_MODE =
+  import.meta.env.DEV &&
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('preview') === '1';
+
+const PREVIEW_USER: UserProfile = {
+  id: 0,
+  username: 'preview',
+  role: 'member',
+  enabled: true,
+  created_at: new Date().toISOString(),
+};
+
 const FALLBACK_HOME_NODE: VpnNode = {
   id: 'kr-home-1',
   name: '대한민국 · 3004 본사',
@@ -124,6 +158,34 @@ const FALLBACK_HOME_NODE: VpnNode = {
   is_local: true,
   enabled: true,
 };
+
+const PREVIEW_NODES: VpnNode[] = [
+  FALLBACK_HOME_NODE,
+  {
+    id: 'us-west-1',
+    name: '미국 · 서부',
+    region: 'US',
+    country_flag: '🇺🇸',
+    host: '203.0.113.10',
+    port: 51820,
+    endpoint: '203.0.113.10:51820',
+    subnet: '10.79.0.0/24',
+    is_local: false,
+    enabled: true,
+  },
+  {
+    id: 'eu-fra-1',
+    name: '독일 · 프랑크푸르트',
+    region: 'DE',
+    country_flag: '🇩🇪',
+    host: '203.0.113.20',
+    port: 51820,
+    endpoint: '203.0.113.20:51820',
+    subnet: '10.80.0.0/24',
+    is_local: false,
+    enabled: true,
+  },
+];
 
 function decodeOfflineUserFromToken(token: string | null | undefined): UserProfile | null {
   if (!token) return null;
@@ -360,6 +422,16 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     (async () => {
+      if (PREVIEW_MODE) {
+        autoConnectDone.current = true; // 미리보기는 연결 해제 상태로 시작
+        setUser(PREVIEW_USER);
+        setNodes(PREVIEW_NODES);
+        setPings({ 'kr-home-1': 12, 'us-west-1': 148, 'eu-fra-1': 231 });
+        setPublicIp('203.0.113.77');
+        setServerOnline(true);
+        setBooting(false);
+        return;
+      }
       let loaded = settings;
       let initialVpnState: TunnelRuntimeState | null = null;
       if (window.vpnDesktop) {
@@ -528,6 +600,22 @@ export const App: React.FC = () => {
   const handleConnect = useCallback(
     async (overrideNode?: VpnNode) => {
       const target = overrideNode || selectedNode || FALLBACK_HOME_NODE;
+      if (PREVIEW_MODE) {
+        // 서버/터널 없이 연결된 화면만 시뮬레이션
+        setVpnState((v) => ({
+          ...v,
+          connected: true,
+          connecting: false,
+          assignedIp: '10.77.0.42',
+          nodeName: target.name,
+          connectedAt: Date.now(),
+          rxBytes: 48_200_000,
+          txBytes: 6_400_000,
+          rxSpeedBps: 2_400_000,
+          txSpeedBps: 380_000,
+        }));
+        return;
+      }
       if (!target || !settings.token) return;
       try {
         const osPlat = isMac
@@ -674,9 +762,22 @@ export const App: React.FC = () => {
   }, [handleConnect, nodes, settings.autoConnect, settings.selectedNodeId, user, vpnState.connected]);
 
   const handleDisconnect = async () => {
+    if (PREVIEW_MODE) {
+      setVpnState((v) => ({
+        ...v,
+        connected: false,
+        assignedIp: null,
+        connectedAt: null,
+        rxSpeedBps: 0,
+        txSpeedBps: 0,
+      }));
+      showToast('연결을 종료하고 DNS·라우팅을 기본 상태로 복원했습니다.');
+      return;
+    }
     clearInternalGatewayPreference();
     if (window.vpnDesktop) {
       await window.vpnDesktop.disconnectTunnel();
+      showToast('연결을 종료하고 DNS·라우팅을 기본 상태로 복원했습니다.');
     }
     setTimeout(() => refreshPublicIp(settings.apiUrl), 1200);
   };
@@ -804,6 +905,34 @@ export const App: React.FC = () => {
     : ['#3b1d8a', '#7c3aed', '#1e1b4b'];
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  // ── dVPN (포인트 · 공유 모드 · P2P 노드) — 현재는 목 데이터 ──
+  const dvpn = useDvpn(vpnState.connected, () => {
+    void handleDisconnect();
+  });
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [safetyOpen, setSafetyOpen] = useState(false);
+  const [safetyAcked, setSafetyAcked] = useState(false);
+  const [nodeFilter, setNodeFilter] = useState<NodeFilter>('all');
+  const dvpnNodes = useMemo(
+    () => buildDvpnNodes(nodes, pings, dvpn.preview.noP2pNodes ? [] : MOCK_P2P_NODES),
+    [nodes, pings, dvpn.preview.noP2pNodes]
+  );
+  const dvpnNodeCounts = useMemo(
+    () => ({
+      all: dvpnNodes.length,
+      p2p: dvpnNodes.filter((n) => n.quality.kind === 'p2p').length,
+      cloud: dvpnNodes.filter((n) => n.quality.kind === 'cloud').length,
+    }),
+    [dvpnNodes]
+  );
+  const requestProviderToggle = (next: boolean) => {
+    if (next && !safetyAcked) {
+      setSafetyOpen(true);
+      return;
+    }
+    dvpn.toggleProvider(next);
+  };
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -863,8 +992,9 @@ export const App: React.FC = () => {
         <header className={`titlebar ${isMac ? 'mac' : ''}`}>
           <div className="titlebar-left">
             <div className="titlebar-brand">
-              <BrandShieldLogo size={17} />
-              <ShinyText text="3004 VPN" speed={5} />
+              <DvpnMark size={17} />
+              <ShinyText text="3004 dVPN" speed={5} />
+              {PREVIEW_MODE && <span className="preview-flag">PREVIEW</span>}
             </div>
             {user && (
               <span
@@ -924,6 +1054,13 @@ export const App: React.FC = () => {
                   {updateState.manualDownloadUrl ? '다운로드' : '업데이트'}
                 </span>
               </button>
+            )}
+            {user && !booting && (
+              <PointsBadge
+                balance={dvpn.balance}
+                direction={dvpn.direction}
+                onClick={() => setLedgerOpen(true)}
+              />
             )}
             {user && !booting && (
               <div className="account-menu-wrap" ref={accountMenuRef}>
@@ -1232,6 +1369,12 @@ export const App: React.FC = () => {
             <div className="content-inner">
             {nav === 'connect' && (
               <AnimatedContent key="tab-connect" className="connect-layout">
+                {dvpn.balance > 0 && dvpn.balance < LOW_BALANCE_THRESHOLD && (
+                  <LowBalanceBanner
+                    balance={dvpn.balance}
+                    onShare={() => requestProviderToggle(true)}
+                  />
+                )}
                 {vpnConflicts.length > 0 && (
                   <div className="vpn-conflict-banner">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -1286,20 +1429,6 @@ export const App: React.FC = () => {
                     speed={vpnState.connecting ? 1.15 : 0.48}
                     style={{ opacity: vpnState.connected ? 0.34 : 0.24 }}
                   />
-                  <div className={`tunnel-badge ${vpnState.connected ? 'active' : ''}`} style={{ position: 'relative', zIndex: 1 }}>
-                    <span className={`status-dot ${vpnState.connected ? 'online' : ''}`} />
-                    <ShinyText
-                      text={
-                        vpnState.connecting
-                          ? vpnState.statusMessage || '터널 협상 중'
-                          : vpnState.connected
-                          ? 'WireGuard 암호화 활성'
-                          : '연결 해제됨'
-                      }
-                      tone={vpnState.connecting ? 'amber' : vpnState.connected ? 'green' : 'default'}
-                      speed={vpnState.connecting ? 1.8 : 3.8}
-                    />
-                  </div>
 
                   <div className="power-button-outer">
                     <button
@@ -1364,74 +1493,66 @@ export const App: React.FC = () => {
                   </div>
 
                   <div
-                    className={`power-status-caption ${
-                      vpnState.connecting
-                        ? 'connecting'
-                        : vpnState.connected
-                        ? 'connected'
-                        : ''
+                    className={`power-status-text ${
+                      vpnState.connecting ? 'connecting' : vpnState.connected ? 'connected' : ''
                     }`}
                   >
                     {vpnState.connecting
-                      ? vpnState.statusMessage || 'CONNECTING...'
+                      ? vpnState.statusMessage || '터널 협상 중'
                       : vpnState.connected
-                      ? 'CONNECTED · 클릭하여 해제'
-                      : 'DISCONNECTED · 클릭하여 연결'}
+                      ? '연결됨'
+                      : '연결 해제됨'}
+                  </div>
+                  <div className="power-status-caption">
+                    {vpnState.connecting
+                      ? '잠시만 기다려 주세요'
+                      : vpnState.connected
+                      ? '버튼을 눌러 해제'
+                      : '버튼을 눌러 연결'}
                   </div>
 
-                  <div
-                    className="mono"
-                    style={{
-                      marginTop: 8,
-                      fontSize: 18,
-                      fontWeight: 500,
-                      color: vpnState.connected ? 'var(--text-primary)' : 'var(--text-muted)',
-                    }}
-                  >
+                  <div className={`power-timer mono ${vpnState.connected ? 'on' : ''}`}>
                     {formatDuration(uptimeSec)}
                   </div>
+                  {vpnState.connected && dvpn.preview.tunnelKind === 'p2p' && (
+                    <SessionUsage usedMb={dvpn.session.usedMb} spent={dvpn.session.spent} />
+                  )}
+                  {vpnState.connected && vpnConflicts.length === 0 && (
+                    <ProtectionHookNote tone="ok" text="타사 VPN 충돌 없음 · 연결 해제 시 DNS가 자동 복원됩니다" />
+                  )}
 
-                  <StarBorder
-                    className="selected-server-star"
-                    color={vpnState.connected ? '#22c55e' : '#ad6dff'}
-                    speed={vpnState.connected ? '4s' : '6s'}
-                    innerClassName="selected-server-strip-inner"
-                    onClick={() => setNav('servers')}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-                      <RegionCodeBadge region={selectedNode?.region || 'KR'} />
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>
-                          {selectedNode?.name || '노드 선택'}
-                        </div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {vpnState.connected && vpnState.assignedIp ? (
-                            <>
-                              내부 할당 <DecryptedText text={vpnState.assignedIp} speed={26} />
-                            </>
-                          ) : (
-                            selectedNode?.host || '—'
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <SignalBars ms={selectedNode ? pings[selectedNode.id] : null} />
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                        {selectedNode && typeof pings[selectedNode.id] === 'number' ? (
-                          <CountUp to={pings[selectedNode.id] as number} suffix=" ms" duration={360} />
+                  <button type="button" className="server-row" onClick={() => setNav('servers')}>
+                    <span className="server-row__region mono">{selectedNode?.region || 'KR'}</span>
+                    <span className="server-row__main">
+                      <span className="server-row__name">{selectedNode?.name || '노드 선택'}</span>
+                      <span className="server-row__sub mono">
+                        <span className={dvpn.preview.tunnelKind === 'p2p' ? 'server-row__kind p2p' : 'server-row__kind'}>
+                          {dvpn.preview.tunnelKind === 'p2p' ? 'P2P 암호화 터널 (myst)' : 'Cloud WireGuard'}
+                        </span>
+                        {' · '}
+                        {vpnState.connected && vpnState.assignedIp ? (
+                          <>
+                            할당 <DecryptedText text={vpnState.assignedIp} speed={26} />
+                          </>
                         ) : (
-                          '—'
+                          selectedNode?.host || '—'
                         )}
                       </span>
-                      <ChevronRightIcon size={15} />
-                    </div>
-                  </StarBorder>
+                    </span>
+                    <SignalBars ms={selectedNode ? pings[selectedNode.id] : null} />
+                    <span className="server-row__ms mono">
+                      {selectedNode && typeof pings[selectedNode.id] === 'number' ? (
+                        <CountUp to={pings[selectedNode.id] as number} suffix=" ms" duration={360} />
+                      ) : (
+                        '—'
+                      )}
+                    </span>
+                    <ChevronRightIcon size={15} />
+                  </button>
                 </section>
 
                 <section className="telemetry-grid">
-                  <SpotlightCard className="metric-card" spotlightColor={spotlightAccent}>
+                  <div className="metric-card">
                     <div className="metric-head">
                       <span>외부 공인 IPv4</span>
                       <button
@@ -1453,9 +1574,9 @@ export const App: React.FC = () => {
                     <div className="metric-sub">
                       {settings.tunnelMode === 'full' ? '전체 트래픽 라우팅' : '내부망 분할 라우팅'}
                     </div>
-                  </SpotlightCard>
+                  </div>
 
-                  <SpotlightCard className="metric-card" spotlightColor={spotlightAccent}>
+                  <div className="metric-card">
                     <div className="metric-head">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <ArrowDownIcon size={12} /> 다운로드
@@ -1471,9 +1592,9 @@ export const App: React.FC = () => {
                     </div>
                     <div className="metric-val mono">{formatSpeed(vpnState.rxSpeedBps)}</div>
                     <div className="metric-sub mono">누적 {formatBytes(vpnState.rxBytes)}</div>
-                  </SpotlightCard>
+                  </div>
 
-                  <SpotlightCard className="metric-card" spotlightColor={spotlightAccent}>
+                  <div className="metric-card">
                     <div className="metric-head">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <ArrowUpIcon size={12} /> 업로드
@@ -1481,8 +1602,15 @@ export const App: React.FC = () => {
                     </div>
                     <div className="metric-val mono">{formatSpeed(vpnState.txSpeedBps)}</div>
                     <div className="metric-sub mono">누적 {formatBytes(vpnState.txBytes)}</div>
-                  </SpotlightCard>
+                  </div>
                 </section>
+
+                <ProviderCard
+                  on={dvpn.providerOn}
+                  stats={dvpn.providerStats}
+                  mystMissing={dvpn.preview.mystMissing}
+                  onRequestToggle={requestProviderToggle}
+                />
               </AnimatedContent>
             )}
 
@@ -1699,45 +1827,66 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
-                {nodes.map((node, idx) => {
-                  const active = selectedNode?.id === node.id;
-                  const ms = pings[node.id];
-                  return (
-                    <AnimatedContent key={node.id} delay={idx * 45}>
-                      <SpotlightCard
-                        spotlightColor={active ? 'rgba(34, 197, 94, 0.18)' : spotlightAccent}
-                        className={`server-item ${active ? 'active' : ''}`}
-                        onClick={async () => {
-                          await patchSettings({ selectedNodeId: node.id });
-                          setNav('connect');
-                          if (vpnState.connected) {
-                            await handleConnect(node);
-                          }
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                          <RegionCodeBadge region={node.region} />
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: 13.5 }}>{node.name}</div>
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                              {node.endpoint}
+                <NodeFilterChips value={nodeFilter} onChange={setNodeFilter} counts={dvpnNodeCounts} />
+
+                {nodeFilter !== 'cloud' && dvpnNodeCounts.p2p === 0 && (
+                  <EmptyP2pState onShowCloud={() => setNodeFilter('cloud')} />
+                )}
+
+                <div className="node-head">
+                  <span />
+                  <span>노드</span>
+                  <span className="r">지연</span>
+                  <span className="r">손실</span>
+                  <span className="r">속도 ↓/↑ (Mbps)</span>
+                  <span />
+                  <span className="r">비용</span>
+                </div>
+
+                {dvpnNodes
+                  .filter((n) => nodeFilter === 'all' || n.quality.kind === nodeFilter)
+                  .map((node, idx) => {
+                    const active = !!node.real && selectedNode?.id === node.id;
+                    const isP2p = node.quality.kind === 'p2p';
+                    const addr = isP2p
+                      ? node.endpoint.replace(/^myst:\/\//, '')
+                      : (node.real?.host || node.endpoint).replace(/:\d+$/, '');
+                    return (
+                      <AnimatedContent key={node.id} delay={idx * 45}>
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          className={`node-row ${active ? 'active' : ''}`}
+                          onClick={async () => {
+                            if (!node.real) {
+                              dvpn.setPreview((p) => ({ ...p, tunnelKind: 'p2p' }));
+                              showToast('P2P 노드는 백엔드 연동 전이라 화면 미리보기만 가능합니다.');
+                              return;
+                            }
+                            dvpn.setPreview((p) => ({ ...p, tunnelKind: 'cloud' }));
+                            await patchSettings({ selectedNodeId: node.id });
+                            setNav('connect');
+                            if (vpnState.connected) {
+                              await handleConnect(node.real);
+                            }
+                          }}
+                        >
+                          <span className="node-row__region mono">{node.region}</span>
+                          <div className="node-row__main">
+                            <div className="node-row__name">{node.name}</div>
+                            <div className="node-row__sub mono">
+                              <span className={isP2p ? 'node-row__kind p2p' : 'node-row__kind'}>
+                                {isP2p ? 'P2P' : 'Cloud'}
+                              </span>
+                              {' · '}
+                              {addr}
                             </div>
                           </div>
+                          <NodeQualityMeta node={node} loading={pingingNodes && !isP2p} />
                         </div>
-
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                          <SignalBars ms={ms} />
-                          <span
-                            className="mono"
-                            style={{ width: 52, textAlign: 'right', fontSize: 12, color: 'var(--text-secondary)' }}
-                          >
-                            {pingingNodes ? '...' : ms != null ? `${ms} ms` : '—'}
-                          </span>
-                        </div>
-                      </SpotlightCard>
-                    </AnimatedContent>
-                  );
-                })}
+                      </AnimatedContent>
+                    );
+                  })}
               </AnimatedContent>
             )}
 
@@ -2611,6 +2760,44 @@ export const App: React.FC = () => {
             </div>
           </SpotlightCard>
         </div>
+      )}
+
+      <LedgerModal
+        open={ledgerOpen}
+        balance={dvpn.balance}
+        availableGb={dvpn.availableGb}
+        ledger={dvpn.ledger}
+        onClose={() => setLedgerOpen(false)}
+      />
+      <ProviderSafetyModal
+        open={safetyOpen}
+        onCancel={() => setSafetyOpen(false)}
+        onConfirm={() => {
+          setSafetyAcked(true);
+          setSafetyOpen(false);
+          dvpn.toggleProvider(true);
+        }}
+      />
+      <DepletedDialog
+        open={dvpn.depleted}
+        onClose={dvpn.dismissDepleted}
+        onShare={() => {
+          dvpn.dismissDepleted();
+          setNav('connect');
+          requestProviderToggle(true);
+        }}
+      />
+      {import.meta.env.DEV && (
+        <DvpnPreviewBar
+          tunnelKind={dvpn.preview.tunnelKind}
+          noP2pNodes={dvpn.preview.noP2pNodes}
+          mystMissing={dvpn.preview.mystMissing}
+          onTunnelKind={(k) => dvpn.setPreview((p) => ({ ...p, tunnelKind: k }))}
+          onNoP2p={(v) => dvpn.setPreview((p) => ({ ...p, noP2pNodes: v }))}
+          onMystMissing={(v) => dvpn.setPreview((p) => ({ ...p, mystMissing: v }))}
+          onBalance={dvpn.forceBalance}
+          onDepleted={dvpn.triggerDepleted}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}

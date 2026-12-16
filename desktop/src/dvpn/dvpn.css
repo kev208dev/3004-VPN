@@ -1,0 +1,305 @@
+/* 3004 dVPN — 신규 화면 스타일. 기존 토큰(--bg-*, --text-*, --accent-*)을 그대로 재사용하고
+   dVPN 전용 서브 컬러(시안)만 추가합니다. */
+:root {
+  --dvpn-accent: #22d3ee;
+  --dvpn-accent-soft: rgba(34, 211, 238, 0.12);
+  --dvpn-accent-line: rgba(34, 211, 238, 0.38);
+}
+
+/* ── 브랜드 ── */
+.dvpn-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--dvpn-accent-line);
+  background: var(--dvpn-accent-soft);
+  color: var(--dvpn-accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+/* ── 헤더 포인트 배지 ── */
+.points-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 10px 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.points-badge:hover { border-color: var(--dvpn-accent-line); background: var(--bg-hover); }
+.points-badge__coin {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--dvpn-accent);
+  color: #06232b;
+  font-size: 10px;
+  font-weight: 800;
+}
+.points-badge__val { font-weight: 600; }
+.points-badge__dir { font-size: 8px; animation: dvpn-blink 1.4s ease-in-out infinite; }
+.points-badge.up .points-badge__dir { color: var(--accent-green); }
+.points-badge.down .points-badge__dir { color: var(--accent-amber); }
+.points-badge.low { border-color: rgba(239, 68, 68, 0.55); }
+.points-badge.low .points-badge__coin { background: var(--accent-danger); color: #fff; }
+.points-badge.low .points-badge__val { color: #fca5a5; }
+@keyframes dvpn-blink { 50% { opacity: 0.25; } }
+
+/* ── 공통 모달 / 버튼 ── */
+.dvpn-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(3px);
+  -webkit-app-region: no-drag;
+}
+.dvpn-modal {
+  width: min(440px, calc(100vw - 48px));
+  max-height: calc(100vh - 80px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+.dvpn-modal--narrow { width: min(360px, calc(100vw - 48px)); align-items: stretch; }
+.dvpn-modal__head { display: flex; align-items: center; justify-content: space-between; }
+.dvpn-modal__title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+.dvpn-modal__actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.dvpn-btn {
+  padding: 9px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+.dvpn-btn.primary { background: var(--dvpn-accent); border-color: var(--dvpn-accent); color: #06232b; }
+.dvpn-btn.primary:hover:not(:disabled) { background: #67e8f9; }
+.dvpn-btn.ghost { background: transparent; color: var(--text-secondary); }
+.dvpn-btn.ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
+.dvpn-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* ── 원장 ── */
+.ledger-summary {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--dvpn-accent-line);
+  background: linear-gradient(135deg, var(--dvpn-accent-soft), transparent);
+}
+.ledger-summary__bal { font-size: 26px; font-weight: 700; }
+.ledger-summary__bal span { font-size: 14px; color: var(--dvpn-accent); }
+.ledger-summary__sub { margin-top: 2px; font-size: 12px; color: var(--text-secondary); }
+.ledger-list { display: flex; flex-direction: column; overflow-y: auto; min-height: 0; }
+.ledger-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.ledger-row:last-child { border-bottom: none; }
+.ledger-row__main { flex: 1; min-width: 0; }
+.ledger-row__label { font-size: 12.5px; font-weight: 500; }
+.ledger-row__at { font-size: 10.5px; color: var(--text-muted); margin-top: 2px; }
+.ledger-row__delta { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
+.ledger-row__delta.plus { color: var(--accent-green); }
+.ledger-row__delta.minus { color: var(--accent-amber); }
+.ledger-tag {
+  flex-shrink: 0;
+  width: 84px;
+  text-align: center;
+  padding: 3px 0;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+.ledger-tag.bonus { color: var(--dvpn-accent); border-color: var(--dvpn-accent-line); background: var(--dvpn-accent-soft); }
+.ledger-tag.share { color: #86efac; border-color: rgba(34, 197, 94, 0.4); background: var(--accent-green-soft); }
+.ledger-tag.p2p { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); }
+
+/* ── 잔액 부족 / STOP ── */
+.dvpn-low-banner { margin-bottom: 12px; }
+.depleted-icon {
+  align-self: center;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+  font-size: 22px;
+  font-weight: 800;
+}
+.depleted-desc { font-size: 12.5px; line-height: 1.55; color: var(--text-secondary); text-align: center; }
+
+/* ── 홈 연결 화면 ── */
+.session-usage {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.session-usage__sep { color: var(--text-muted); }
+.session-usage__cost { color: var(--accent-amber); font-weight: 600; }
+
+.hook-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.hook-note.ok svg { color: #4ade80; }
+
+/* ── Provider 공유 카드 ── */
+.provider-card {
+  margin-top: 26px;
+  padding: 18px 0 0;
+  border-top: 1px solid var(--border-hairline);
+}
+.provider-card__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.provider-card__title { font-size: 14px; font-weight: 500; }
+.provider-card__desc { margin-top: 2px; font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.provider-card__guard { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); }
+.provider-card__guard svg { color: #4ade80; }
+.provider-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: #fde68a;
+}
+.provider-notice strong { font-weight: 500; }
+.provider-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 16px; }
+.provider-metric__k { font-size: 12px; color: var(--text-muted); }
+.provider-metric__v { margin-top: 2px; font-size: 17px; font-weight: 500; }
+.provider-metric__v small { margin-left: 3px; font-size: 12px; color: var(--text-muted); font-weight: 400; }
+.provider-metric__v.plus { color: #4ade80; }
+
+.dvpn-switch { position: relative; display: inline-block; width: 40px; height: 22px; cursor: pointer; }
+.dvpn-switch input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: inherit; }
+.dvpn-switch__slider { position: absolute; inset: 0; border-radius: 999px; background: var(--bg-hover); border: 1px solid var(--border-strong); transition: background 0.18s ease; }
+.dvpn-switch__slider::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.18s ease; }
+.dvpn-switch input:checked + .dvpn-switch__slider { background: var(--dvpn-accent); border-color: var(--dvpn-accent); }
+.dvpn-switch input:checked + .dvpn-switch__slider::after { transform: translateX(18px); }
+.dvpn-switch input:disabled + .dvpn-switch__slider { opacity: 0.4; }
+
+/* ── 안전 안내 모달 ── */
+.safety-list { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.safety-list li { display: flex; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-hairline); background: var(--bg-canvas); }
+.safety-list__ico { font-size: 15px; line-height: 1.3; }
+.safety-list b { display: block; font-size: 12.5px; }
+.safety-list span:not(.safety-list__ico) { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-muted); }
+.safety-check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; }
+.safety-check input { accent-color: var(--dvpn-accent); }
+
+/* ── 노드 목록 ── */
+.node-filter { display: flex; gap: 22px; border-bottom: 1px solid var(--border-hairline); margin-bottom: 4px; }
+.node-filter__chip {
+  padding: 8px 0;
+  margin-bottom: -1px;
+  background: none;
+  border: 0;
+  border-bottom: 1.5px solid transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.node-filter__chip span { margin-left: 5px; font-size: 12px; color: var(--text-muted); }
+.node-filter__chip:hover { color: var(--text-secondary); }
+.node-filter__chip.active { color: var(--text-primary); border-bottom-color: var(--text-primary); }
+
+.node-head, .node-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 64px 56px 124px 52px 92px;
+  align-items: center;
+  column-gap: 12px;
+}
+.node-head { padding: 10px 12px 6px; font-size: 11px; color: #52525b; }
+.node-head .r, .node-cell.r { text-align: right; }
+.node-row {
+  position: relative;
+  padding: 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+.node-row:hover { background: rgba(255, 255, 255, 0.025); }
+.node-row.active { background: rgba(34, 197, 94, 0.06); }
+.node-row.active::before { content: ''; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; border-radius: 1px; background: var(--accent-green); }
+.node-row__region { font-size: 12px; font-weight: 500; color: var(--text-muted); }
+.node-row__main { min-width: 0; }
+.node-row__name { font-size: 14px; font-weight: 500; }
+.node-row__sub { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-row__kind.p2p { color: var(--dvpn-accent); }
+.node-cell { font-size: 13px; color: var(--text-secondary); }
+.node-cell.dim { color: var(--text-muted); }
+.node-cell.warn { color: var(--accent-amber); }
+.node-signal { justify-self: end; }
+.node-cost { color: var(--text-muted); }
+.node-cost.own { color: #4ade80; }
+
+.empty-p2p { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 30px 20px; margin-bottom: 8px; border-bottom: 1px solid var(--border-hairline); text-align: center; }
+.empty-p2p__ico { color: var(--dvpn-accent); opacity: 0.8; }
+.empty-p2p__title { font-size: 13.5px; font-weight: 700; }
+.empty-p2p__desc { max-width: 320px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+
+/* ── 개발 모드 전용 미리보기 바 ── */
+.preview-bar {
+  position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 90;
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 10px;
+  background: rgba(24, 24, 30, 0.92); border: 1px dashed var(--border-strong);
+  -webkit-app-region: no-drag;
+ flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px);}
+.preview-bar__label { padding: 0 6px; font-size: 10px; font-weight: 700; color: var(--dvpn-accent); letter-spacing: 0.04em; white-space: nowrap; }
+.preview-bar button { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-elevated); color: var(--text-secondary); font-size: 11px; cursor: pointer; white-space: nowrap; }
+.preview-bar button:hover { color: var(--text-primary); border-color: var(--border-strong); }
+
+.preview-flag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: #fde68a;
+  border: 1px dashed rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+body.has-preview-bar .content-inner { padding-bottom: 64px; }
+
+/* 오로라는 박스 없이 가운데에서 번지도록 가장자리를 부드럽게 */
+.hero-card .aurora-container {
+  -webkit-mask-image: radial-gradient(ellipse at 50% 38%, #000 18%, transparent 68%);
+  mask-image: radial-gradient(ellipse at 50% 38%, #000 18%, transparent 68%);
+}
