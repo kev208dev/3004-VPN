@@ -8,6 +8,11 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+/// dVPN 기능 스위치. 디버그 실행에서는 항상 켜지고, 릴리스 빌드에서는 기본이 꺼져 있습니다.
+/// 켜려면: flutter build apk --dart-define=DVPN=true
+/// 포인트·노드·원장은 아직 목(mock) 데이터이므로 백엔드 연동 전에는 켜지 마세요.
+const bool kDvpnEnabled = kDebugMode || bool.fromEnvironment('DVPN');
+
 const _bgCanvas = Color(0xFF09090B);
 const _bgSurface = Color(0xFF121216);
 const _bgElevated = Color(0xFF18181E);

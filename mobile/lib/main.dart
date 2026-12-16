@@ -1024,10 +1024,10 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   Timer? _dvpnTimer;
   bool _dvpnStopping = false;
 
-  bool get _dvpnDraining => _isConnected && _dvpnKind == DvpnTunnelKind.p2p;
+  bool get _dvpnDraining => kDvpnEnabled && _isConnected && _dvpnKind == DvpnTunnelKind.p2p;
 
   List<DvpnP2pNode> get _dvpnP2pNodes =>
-      _dvpnNoP2p ? const [] : kDvpnMockP2pNodes.where((n) => n.eligible).toList();
+      (!kDvpnEnabled || _dvpnNoP2p) ? const [] : kDvpnMockP2pNodes.where((n) => n.eligible).toList();
 
   /// P2P 사용 차감 시뮬레이션 (2초마다 8MB ≈ 0.8P). 백엔드 연동 시 API/소켓으로 교체.
   void _dvpnTick() {
@@ -1315,14 +1315,16 @@ class _MainWorkspaceState extends State<MainWorkspace> {
                 children: [
                   Row(
                     children: [
-                      const DvpnMark(size: 24),
+                      kDvpnEnabled ? const DvpnMark(size: 24) : const BrandShieldMark(size: 24),
                       const SizedBox(width: 9),
-                      const Text(
-                        '3004 dVPN',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: -0.2),
+                      Text(
+                        kDvpnEnabled ? '3004 dVPN' : '3004 VPN',
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: -0.2),
                       ),
-                      const SizedBox(width: 6),
-                      const DvpnTag(),
+                      if (kDvpnEnabled) ...[
+                        const SizedBox(width: 6),
+                        const DvpnTag(),
+                      ],
                       const SizedBox(width: 8),
                       Container(
                         width: 7,
@@ -1338,16 +1340,18 @@ class _MainWorkspaceState extends State<MainWorkspace> {
                         ),
                       ),
                       const Spacer(),
-                      DvpnPointsChip(
-                        balance: _dvpnBalance,
-                        draining: _dvpnDraining,
-                        onTap: () => showDvpnLedgerSheet(
-                          context,
+                      if (kDvpnEnabled) ...[
+                        DvpnPointsChip(
                           balance: _dvpnBalance,
-                          ledger: _dvpnLedger,
+                          draining: _dvpnDraining,
+                          onTap: () => showDvpnLedgerSheet(
+                            context,
+                            balance: _dvpnBalance,
+                            ledger: _dvpnLedger,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
+                        const SizedBox(width: 8),
+                      ],
                       PopupMenuButton<String>(
                         color: const Color(0xFF16161C),
                         shape: RoundedRectangleBorder(
@@ -1512,7 +1516,7 @@ class _MainWorkspaceState extends State<MainWorkspace> {
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        if (_dvpnBalance > 0 && _dvpnBalance < dvpnLowBalance)
+        if (kDvpnEnabled && _dvpnBalance > 0 && _dvpnBalance < dvpnLowBalance)
           DvpnLowBalanceBanner(balance: _dvpnBalance, onEarn: _dvpnShowShareInfo),
         const SizedBox(height: 8),
         Center(
@@ -1850,18 +1854,19 @@ class _MainWorkspaceState extends State<MainWorkspace> {
             }
           },
         ),
-        DvpnNodeFilterChips(
-          value: _dvpnFilter,
-          counts: {
-            DvpnNodeFilter.all: _dvpnP2pNodes.length + _nodes.length,
-            DvpnNodeFilter.p2p: _dvpnP2pNodes.length,
-            DvpnNodeFilter.cloud: _nodes.length,
-          },
-          onChanged: (f) => setState(() => _dvpnFilter = f),
-        ),
+        if (kDvpnEnabled)
+          DvpnNodeFilterChips(
+            value: _dvpnFilter,
+            counts: {
+              DvpnNodeFilter.all: _dvpnP2pNodes.length + _nodes.length,
+              DvpnNodeFilter.p2p: _dvpnP2pNodes.length,
+              DvpnNodeFilter.cloud: _nodes.length,
+            },
+            onChanged: (f) => setState(() => _dvpnFilter = f),
+          ),
         if (_dvpnFilter != DvpnNodeFilter.cloud && p2p.isNotEmpty)
           DvpnSortToggle(value: _dvpnSort, onChanged: (v) => setState(() => _dvpnSort = v)),
-        if (_dvpnFilter != DvpnNodeFilter.cloud && p2p.isEmpty)
+        if (kDvpnEnabled && _dvpnFilter != DvpnNodeFilter.cloud && p2p.isEmpty)
           DvpnEmptyP2p(onShowCloud: () => setState(() => _dvpnFilter = DvpnNodeFilter.cloud)),
         if (_dvpnFilter != DvpnNodeFilter.cloud)
           ...p2p.map((n) => DvpnNodeRow(
