@@ -57,6 +57,7 @@ import {
 import { buildDvpnNodes, MOCK_P2P_NODES } from './dvpn/mock';
 import { LOW_BALANCE_THRESHOLD, NodeFilter } from './dvpn/types';
 import { useDvpn } from './dvpn/useDvpn';
+import { DVPN_ENABLED } from './dvpn/flag';
 import {
   AdminOverview,
   AppUpdateState,
@@ -908,7 +909,7 @@ export const App: React.FC = () => {
   const [safetyAcked, setSafetyAcked] = useState(false);
   const [nodeFilter, setNodeFilter] = useState<NodeFilter>('all');
   const dvpnNodes = useMemo(
-    () => buildDvpnNodes(nodes, pings, dvpn.preview.noP2pNodes ? [] : MOCK_P2P_NODES),
+    () => buildDvpnNodes(nodes, pings, !DVPN_ENABLED || dvpn.preview.noP2pNodes ? [] : MOCK_P2P_NODES),
     [nodes, pings, dvpn.preview.noP2pNodes]
   );
   const dvpnNodeCounts = useMemo(
@@ -985,8 +986,8 @@ export const App: React.FC = () => {
         <header className={`titlebar ${isMac ? 'mac' : ''}`}>
           <div className="titlebar-left">
             <div className="titlebar-brand">
-              <DvpnMark size={17} />
-              <ShinyText text="3004 dVPN" speed={5} />
+              {DVPN_ENABLED ? <DvpnMark size={17} /> : <BrandShieldLogo size={17} />}
+              <ShinyText text={DVPN_ENABLED ? '3004 dVPN' : '3004 VPN'} speed={5} />
               {PREVIEW_MODE && <span className="preview-flag">PREVIEW</span>}
             </div>
             {user && (
@@ -1048,7 +1049,7 @@ export const App: React.FC = () => {
                 </span>
               </button>
             )}
-            {user && !booting && (
+            {DVPN_ENABLED && user && !booting && (
               <PointsBadge
                 balance={dvpn.balance}
                 direction={dvpn.direction}
@@ -1362,7 +1363,7 @@ export const App: React.FC = () => {
             <div className="content-inner">
             {nav === 'connect' && (
               <AnimatedContent key="tab-connect" className="connect-layout">
-                {dvpn.balance > 0 && dvpn.balance < LOW_BALANCE_THRESHOLD && (
+                {DVPN_ENABLED && dvpn.balance > 0 && dvpn.balance < LOW_BALANCE_THRESHOLD && (
                   <LowBalanceBanner
                     balance={dvpn.balance}
                     onShare={() => requestProviderToggle(true)}
@@ -1504,10 +1505,10 @@ export const App: React.FC = () => {
                   <div className={`power-timer mono ${vpnState.connected ? 'on' : ''}`}>
                     {formatDuration(uptimeSec)}
                   </div>
-                  {vpnState.connected && dvpn.preview.tunnelKind === 'p2p' && (
+                  {DVPN_ENABLED && vpnState.connected && dvpn.preview.tunnelKind === 'p2p' && (
                     <SessionUsage usedMb={dvpn.session.usedMb} spent={dvpn.session.spent} />
                   )}
-                  {vpnState.connected && vpnConflicts.length === 0 && (
+                  {DVPN_ENABLED && vpnState.connected && vpnConflicts.length === 0 && (
                     <ProtectionHookNote tone="ok" text="타사 VPN 충돌 없음 · 연결 해제 시 DNS가 자동 복원됩니다" />
                   )}
 
@@ -1589,12 +1590,14 @@ export const App: React.FC = () => {
                   </div>
                 </section>
 
-                <ProviderCard
-                  on={dvpn.providerOn}
-                  stats={dvpn.providerStats}
-                  mystMissing={dvpn.preview.mystMissing}
-                  onRequestToggle={requestProviderToggle}
-                />
+                {DVPN_ENABLED && (
+                  <ProviderCard
+                    on={dvpn.providerOn}
+                    stats={dvpn.providerStats}
+                    mystMissing={dvpn.preview.mystMissing}
+                    onRequestToggle={requestProviderToggle}
+                  />
+                )}
               </AnimatedContent>
             )}
 
@@ -1811,9 +1814,11 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
-                <NodeFilterChips value={nodeFilter} onChange={setNodeFilter} counts={dvpnNodeCounts} />
+                {DVPN_ENABLED && (
+                  <NodeFilterChips value={nodeFilter} onChange={setNodeFilter} counts={dvpnNodeCounts} />
+                )}
 
-                {nodeFilter !== 'cloud' && dvpnNodeCounts.p2p === 0 && (
+                {DVPN_ENABLED && nodeFilter !== 'cloud' && dvpnNodeCounts.p2p === 0 && (
                   <EmptyP2pState onShowCloud={() => setNodeFilter('cloud')} />
                 )}
 
@@ -2746,31 +2751,35 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <LedgerModal
-        open={ledgerOpen}
-        balance={dvpn.balance}
-        availableGb={dvpn.availableGb}
-        ledger={dvpn.ledger}
-        onClose={() => setLedgerOpen(false)}
-      />
-      <ProviderSafetyModal
-        open={safetyOpen}
-        onCancel={() => setSafetyOpen(false)}
-        onConfirm={() => {
-          setSafetyAcked(true);
-          setSafetyOpen(false);
-          dvpn.toggleProvider(true);
-        }}
-      />
-      <DepletedDialog
-        open={dvpn.depleted}
-        onClose={dvpn.dismissDepleted}
-        onShare={() => {
-          dvpn.dismissDepleted();
-          setNav('connect');
-          requestProviderToggle(true);
-        }}
-      />
+      {DVPN_ENABLED && (
+        <>
+        <LedgerModal
+          open={ledgerOpen}
+          balance={dvpn.balance}
+          availableGb={dvpn.availableGb}
+          ledger={dvpn.ledger}
+          onClose={() => setLedgerOpen(false)}
+        />
+        <ProviderSafetyModal
+          open={safetyOpen}
+          onCancel={() => setSafetyOpen(false)}
+          onConfirm={() => {
+            setSafetyAcked(true);
+            setSafetyOpen(false);
+            dvpn.toggleProvider(true);
+          }}
+        />
+        <DepletedDialog
+          open={dvpn.depleted}
+          onClose={dvpn.dismissDepleted}
+          onShare={() => {
+            dvpn.dismissDepleted();
+            setNav('connect');
+            requestProviderToggle(true);
+          }}
+        />
+        </>
+      )}
       {import.meta.env.DEV && (
         <DvpnPreviewBar
           tunnelKind={dvpn.preview.tunnelKind}
