@@ -112,19 +112,16 @@ export const LedgerModal: React.FC<{
 /* ───────────── 잔액 부족 배너 / 강제 종료 다이얼로그 ───────────── */
 
 export const LowBalanceBanner: React.FC<{ balance: number; onShare: () => void }> = ({ balance, onShare }) => (
-  <div className="vpn-conflict-banner dvpn-low-banner">
-    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-      <span className="conflict-dot" />
-      <div>
-        <div style={{ fontSize: 12.5, fontWeight: 600, color: '#fde68a' }}>
-          포인트가 {fmtPoints(balance)} P 남았어요
-        </div>
-        <div style={{ fontSize: 11.5, color: 'rgba(254, 243, 199, 0.72)' }}>
-          {LOW_BALANCE_THRESHOLD} P 미만이면 P2P 연결이 곧 자동 종료됩니다.
-        </div>
+  <div className="dvpn-low-banner" role="status">
+    <div className="dvpn-low-banner__text">
+      <div className="dvpn-low-banner__title">
+        포인트가 <b>{fmtPoints(balance)} P</b> 남았어요
+      </div>
+      <div className="dvpn-low-banner__desc">
+        {LOW_BALANCE_THRESHOLD} P 미만이면 P2P 연결이 곧 자동 종료됩니다.
       </div>
     </div>
-    <button type="button" className="btn-conflict-action" onClick={onShare}>공유 모드 켜기</button>
+    <button type="button" className="dvpn-low-banner__btn" onClick={onShare}>공유 모드 켜기</button>
   </div>
 );
 

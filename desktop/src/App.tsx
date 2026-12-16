@@ -103,6 +103,12 @@ function formatSpeed(bps: number): string {
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
+function splitSpeed(bps: number): { value: string; unit: string } {
+  if (!bps || bps < 1024) return { value: String(Math.round(bps || 0)), unit: 'B/s' };
+  if (bps < 1024 * 1024) return { value: (bps / 1024).toFixed(1), unit: 'KB/s' };
+  return { value: (bps / (1024 * 1024)).toFixed(2), unit: 'MB/s' };
+}
+
 function formatDuration(sec: number): string {
   const h = String(Math.floor(sec / 3600)).padStart(2, '0');
   const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
@@ -285,7 +291,6 @@ export const App: React.FC = () => {
     toolMissing: false,
     lastError: null,
   });
-  const [speedHistory, setSpeedHistory] = useState<number[]>(Array(28).fill(0));
   const [uptimeSec, setUptimeSec] = useState(0);
   const autoConnectDone = useRef(false);
 
@@ -518,7 +523,6 @@ export const App: React.FC = () => {
     if (!window.vpnDesktop) return;
     return window.vpnDesktop.onStateChange((s) => {
       setVpnState(s);
-      setSpeedHistory((prev) => [...prev.slice(1), Math.round((s.rxSpeedBps || 0) / 1024)]);
     });
   }, []);
 
@@ -880,17 +884,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (nav === 'admin') void loadAdminOverview(false);
   }, [nav, loadAdminOverview]);
-
-  const sparklinePath = useMemo(() => {
-    const maxVal = Math.max(8, ...speedHistory);
-    return speedHistory
-      .map((v, i) => {
-        const x = (i / (speedHistory.length - 1)) * 120;
-        const y = 26 - (v / maxVal) * 22;
-        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  }, [speedHistory]);
 
   const spotlightAccent = vpnState.connecting
     ? 'rgba(245, 158, 11, 0.18)'
@@ -1376,23 +1369,20 @@ export const App: React.FC = () => {
                   />
                 )}
                 {vpnConflicts.length > 0 && (
-                  <div className="vpn-conflict-banner">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                      <span className="conflict-dot" />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600, color: '#fde68a' }}>
-                          다른 VPN 연결 감지됨: {vpnConflicts.join(', ')}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: 'rgba(254, 243, 199, 0.72)' }}>
-                          동시 실행 시 라우팅·DNS 충돌로 연결이 불안정할 수 있습니다.
-                        </div>
+                  <div className="dvpn-low-banner" role="status">
+                    <div className="dvpn-low-banner__text">
+                      <div className="dvpn-low-banner__title">
+                        다른 VPN 연결 감지됨: <b>{vpnConflicts.join(', ')}</b>
+                      </div>
+                      <div className="dvpn-low-banner__desc">
+                        동시 실행 시 라우팅·DNS 충돌로 연결이 불안정할 수 있습니다.
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                       {hasWarpConflict && (
                         <button
                           type="button"
-                          className="btn-conflict-action"
+                          className="dvpn-low-banner__btn"
                           disabled={clearingWarp}
                           onClick={async () => {
                             if (!window.vpnDesktop?.disconnectWarp) return;
@@ -1552,9 +1542,9 @@ export const App: React.FC = () => {
                 </section>
 
                 <section className="telemetry-grid">
-                  <div className="metric-card">
-                    <div className="metric-head">
-                      <span>외부 공인 IPv4</span>
+                  <div className="stat-col">
+                    <div className="stat-head">
+                      <span className="stat-label">[ IPv4 ]</span>
                       <button
                         type="button"
                         className="icon-action-btn"
@@ -1566,42 +1556,36 @@ export const App: React.FC = () => {
                       </button>
                     </div>
                     <div
-                      className="metric-val mono"
+                      className="stat-value"
                       style={{ opacity: ipRefreshing ? 0.5 : 1, transition: 'opacity 0.15s ease' }}
                     >
                       <DecryptedText text={publicIp} speed={28} />
                     </div>
-                    <div className="metric-sub">
+                    <div className="stat-sub">
                       {settings.tunnelMode === 'full' ? '전체 트래픽 라우팅' : '내부망 분할 라우팅'}
                     </div>
                   </div>
 
-                  <div className="metric-card">
-                    <div className="metric-head">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <ArrowDownIcon size={12} /> 다운로드
-                      </span>
-                      <svg width="64" height="18" viewBox="0 0 120 28">
-                        <path
-                          d={sparklinePath}
-                          fill="none"
-                          stroke="#22c55e"
-                          strokeWidth="2"
-                        />
-                      </svg>
+                  <div className="stat-col">
+                    <div className="stat-head">
+                      <span className="stat-label">[ Down ]</span>
                     </div>
-                    <div className="metric-val mono">{formatSpeed(vpnState.rxSpeedBps)}</div>
-                    <div className="metric-sub mono">누적 {formatBytes(vpnState.rxBytes)}</div>
+                    <div className={`stat-value${vpnState.connected ? '' : ' idle'}`}>
+                      {splitSpeed(vpnState.rxSpeedBps).value}
+                      <small>{splitSpeed(vpnState.rxSpeedBps).unit}</small>
+                    </div>
+                    <div className="stat-sub">누적 {formatBytes(vpnState.rxBytes)}</div>
                   </div>
 
-                  <div className="metric-card">
-                    <div className="metric-head">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <ArrowUpIcon size={12} /> 업로드
-                      </span>
+                  <div className="stat-col">
+                    <div className="stat-head">
+                      <span className="stat-label">[ Up ]</span>
                     </div>
-                    <div className="metric-val mono">{formatSpeed(vpnState.txSpeedBps)}</div>
-                    <div className="metric-sub mono">누적 {formatBytes(vpnState.txBytes)}</div>
+                    <div className={`stat-value${vpnState.connected ? '' : ' idle'}`}>
+                      {splitSpeed(vpnState.txSpeedBps).value}
+                      <small>{splitSpeed(vpnState.txSpeedBps).unit}</small>
+                    </div>
+                    <div className="stat-sub">누적 {formatBytes(vpnState.txBytes)}</div>
                   </div>
                 </section>
 
