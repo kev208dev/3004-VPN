@@ -3,6 +3,8 @@
 //
 // ⚠️ 디자인용 목(mock) 데이터입니다. 백엔드(포인트 원장 / P2P 노드 API) 연동 시
 //    [kDvpnMockLedger], [kDvpnMockP2pNodes] 를 ApiService 호출 결과로 교체하세요.
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -381,35 +383,72 @@ class DvpnLowBalanceBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
         margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        decoration: BoxDecoration(
-          color: _amber.withValues(alpha: 0.1),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: _amber.withValues(alpha: 0.35)),
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '포인트가 ${dvpnFmtPoints(balance)} P 남았어요',
-                    style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(0xFFFDE68A)),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${dvpnLowBalance.toInt()} P 미만이면 P2P 연결이 곧 자동 종료됩니다.',
-                    style: TextStyle(fontSize: 11.5, color: const Color(0xFFFEF3C7).withValues(alpha: 0.72)),
-                  ),
-                ],
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+            child: Container(
+              decoration: BoxDecoration(
+                color: const Color(0x8C07070A),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0x1AFFFFFF)),
               ),
+              child: ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(height: 2, color: const Color(0xFFFBBF24)),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text.rich(
+                            TextSpan(
+                              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: _textPrimary),
+                              children: [
+                                const TextSpan(text: '포인트가 '),
+                                TextSpan(
+                                  text: '${dvpnFmtPoints(balance)} P',
+                                  style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFFFBBF24)),
+                                ),
+                                const TextSpan(text: ' 남았어요'),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${dvpnLowBalance.toInt()} P 미만이면 P2P 연결이 곧 자동 종료됩니다.',
+                            style: const TextStyle(fontSize: 12, color: _textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    OutlinedButton(
+                      onPressed: onEarn,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: _textPrimary,
+                        side: const BorderSide(color: _borderStrong),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                      ),
+                      child: const Text('적립 방법', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
             ),
-            TextButton(
-              onPressed: onEarn,
-              child: const Text('적립 방법', style: TextStyle(fontSize: 12, color: Color(0xFFFDE68A))),
-            ),
-          ],
+          ),
         ),
       );
 }
