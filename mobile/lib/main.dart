@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wireguard_flutter/wireguard_flutter.dart';
 
+import 'dvpn/dvpn_ui.dart';
 import 'models/vpn_models.dart';
 import 'services/api_service.dart';
 import 'services/secure_store.dart';
@@ -35,7 +36,7 @@ const _textSecondary = Color(0xFFA1A1AA);
 const _textMuted = Color(0xFF71717A);
 
 const _monoStyle = TextStyle(
-  fontFamily: 'monospace',
+  fontFamily: 'SUIT',
   fontFeatures: [FontFeature.tabularFigures()],
 );
 
@@ -128,6 +129,7 @@ class Vpn3004App extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
+        fontFamily: 'SUIT',
         scaffoldBackgroundColor: _bgCanvas,
         colorScheme: const ColorScheme.dark(
           primary: _textPrimary,
@@ -1010,6 +1012,80 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   StreamSubscription<VpnStage>? _stageSub;
   Timer? _ticker;
 
+  // ── dVPN (포인트 · P2P 노드) — 현재는 목 데이터 ──
+  double _dvpnBalance = 1000;
+  final List<DvpnLedgerEntry> _dvpnLedger = List.of(kDvpnMockLedger);
+  DvpnTunnelKind _dvpnKind = DvpnTunnelKind.cloud;
+  DvpnNodeFilter _dvpnFilter = DvpnNodeFilter.all;
+  DvpnP2pSort _dvpnSort = DvpnP2pSort.rtt;
+  bool _dvpnNoP2p = false;
+  double _dvpnSessionMb = 0;
+  double _dvpnSessionSpent = 0;
+  Timer? _dvpnTimer;
+  bool _dvpnStopping = false;
+
+  bool get _dvpnDraining => _isConnected && _dvpnKind == DvpnTunnelKind.p2p;
+
+  List<DvpnP2pNode> get _dvpnP2pNodes =>
+      _dvpnNoP2p ? const [] : kDvpnMockP2pNodes.where((n) => n.eligible).toList();
+
+  /// P2P 사용 차감 시뮬레이션 (2초마다 8MB ≈ 0.8P). 백엔드 연동 시 API/소켓으로 교체.
+  void _dvpnTick() {
+    if (!mounted || !_dvpnDraining) return;
+    const mbPerTick = 8.0;
+    const cost = mbPerTick / (1024 / dvpnPointsPerGb);
+    final next = _dvpnBalance - cost;
+    if (next <= 0) {
+      setState(() {
+        _dvpnBalance = 0;
+        _dvpnSessionMb += mbPerTick;
+        _dvpnSessionSpent += cost;
+      });
+      _dvpnForceStop();
+      return;
+    }
+    setState(() {
+      _dvpnBalance = next;
+      _dvpnSessionMb += mbPerTick;
+      _dvpnSessionSpent += cost;
+    });
+  }
+
+  Future<void> _dvpnForceStop() async {
+    if (_dvpnStopping) return;
+    _dvpnStopping = true;
+    try {
+      await _disconnect();
+      if (mounted) setState(_dvpnSettleSession);
+      if (!mounted) return;
+      await showDvpnDepletedDialog(context, onEarn: _dvpnShowShareInfo);
+    } finally {
+      _dvpnStopping = false;
+    }
+  }
+
+  void _dvpnSettleSession() {
+    if (_dvpnSessionSpent > 0) {
+      _dvpnLedger.insert(
+        0,
+        DvpnLedgerEntry(
+          DvpnLedgerKind.p2p,
+          'P2P 사용 ${(_dvpnSessionMb / 1024).toStringAsFixed(2)} GB',
+          -double.parse(_dvpnSessionSpent.toStringAsFixed(1)),
+          '지금',
+        ),
+      );
+    }
+    _dvpnSessionMb = 0;
+    _dvpnSessionSpent = 0;
+  }
+
+  void _dvpnShowShareInfo() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('노드 공유 모드는 데스크톱 앱에서 켤 수 있어요. 적립된 포인트는 모바일에서도 사용됩니다.')),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -1024,6 +1100,7 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       if (conn) _refreshIp();
     });
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
+    _dvpnTimer = Timer.periodic(const Duration(seconds: 2), (_) => _dvpnTick());
     _initData();
   }
 
@@ -1031,6 +1108,7 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   void dispose() {
     _stageSub?.cancel();
     _ticker?.cancel();
+    _dvpnTimer?.cancel();
     super.dispose();
   }
 
@@ -1178,6 +1256,7 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       await widget.vpnEngine.stopTunnel();
       if (mounted) {
         setState(() {
+          _dvpnSettleSession();
           _isConnected = false;
           _connectedSince = null;
           _uptime = Duration.zero;
@@ -1236,12 +1315,14 @@ class _MainWorkspaceState extends State<MainWorkspace> {
                 children: [
                   Row(
                     children: [
-                      const BrandShieldMark(size: 24),
+                      const DvpnMark(size: 24),
                       const SizedBox(width: 9),
                       const Text(
-                        '3004 VPN',
+                        '3004 dVPN',
                         style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: -0.2),
                       ),
+                      const SizedBox(width: 6),
+                      const DvpnTag(),
                       const SizedBox(width: 8),
                       Container(
                         width: 7,
@@ -1257,6 +1338,16 @@ class _MainWorkspaceState extends State<MainWorkspace> {
                         ),
                       ),
                       const Spacer(),
+                      DvpnPointsChip(
+                        balance: _dvpnBalance,
+                        draining: _dvpnDraining,
+                        onTap: () => showDvpnLedgerSheet(
+                          context,
+                          balance: _dvpnBalance,
+                          ledger: _dvpnLedger,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
                       PopupMenuButton<String>(
                         color: const Color(0xFF16161C),
                         shape: RoundedRectangleBorder(
@@ -1413,159 +1504,174 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   }
 
   Widget _buildConnectView() {
-    final auroraColor = _isBusy
-        ? const Color(0x30F59E0B)
-        : (_isConnected ? const Color(0x3022C55E) : const Color(0x307C3AED));
+    final statusText = _isBusy ? '터널 협상 중' : (_isConnected ? '연결됨' : '연결 해제됨');
+    final statusColor = _isBusy
+        ? const Color(0xFFF59E0B)
+        : (_isConnected ? const Color(0xFF4ADE80) : _textSecondary);
+    final ping = _selectedNode != null ? _pings[_selectedNode!.id] : null;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        Container(
-          padding: const EdgeInsets.symmetric(vertical: 30, horizontal: 20),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: _borderSubtle),
-            gradient: RadialGradient(
-              center: const Alignment(0, -0.7),
-              radius: 1.1,
-              colors: [auroraColor, _bgSurface],
+        if (_dvpnBalance > 0 && _dvpnBalance < dvpnLowBalance)
+          DvpnLowBalanceBanner(balance: _dvpnBalance, onEarn: _dvpnShowShareInfo),
+        const SizedBox(height: 8),
+        Center(
+          child: _ElectricPowerButton(
+            connected: _isConnected,
+            connecting: _isBusy,
+            onTap: _isBusy ? null : (_isConnected ? _disconnect : () => _connect()),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Center(
+          child: Text(
+            statusText,
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: statusColor),
+          ),
+        ),
+        const SizedBox(height: 2),
+        Center(
+          child: Text(
+            _isBusy ? '잠시만 기다려 주세요' : (_isConnected ? '버튼을 눌러 해제' : '버튼을 눌러 연결'),
+            style: const TextStyle(fontSize: 12, color: _textMuted),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Center(
+          child: Text(
+            _fmtDur(_uptime),
+            style: _monoStyle.copyWith(
+              fontSize: 22,
+              fontWeight: FontWeight.w500,
+              color: _isConnected ? _textPrimary : _textMuted,
             ),
           ),
-          child: Column(
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                decoration: BoxDecoration(
-                  color: _isConnected ? _accentGreen.withValues(alpha: 0.12) : _bgCanvas,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: _isConnected ? _accentGreen.withValues(alpha: 0.35) : _borderSubtle,
+        ),
+        if (_dvpnDraining) ...[
+          const SizedBox(height: 6),
+          Center(child: DvpnSessionUsage(usedMb: _dvpnSessionMb, spent: _dvpnSessionSpent)),
+        ],
+        const SizedBox(height: 24),
+        InkWell(
+          onTap: () => setState(() => _navIdx = 2),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 14),
+            decoration: const BoxDecoration(
+              border: Border.symmetric(horizontal: BorderSide(color: _borderSubtle)),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: Text(
+                    _selectedNode?.region ?? 'KR',
+                    style: _monoStyle.copyWith(fontSize: 12, fontWeight: FontWeight.w500, color: _textMuted),
                   ),
                 ),
-                child: Text(
-                  _isBusy
-                      ? '터널 협상 중'
-                      : (_isConnected ? 'WireGuard 암호화 활성' : '연결 해제됨'),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: _isConnected ? const Color(0xFF4ADE80) : _textSecondary,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 24),
-              _ElectricPowerButton(
-                connected: _isConnected,
-                connecting: _isBusy,
-                onTap: _isBusy ? null : (_isConnected ? _disconnect : () => _connect()),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                _isBusy
-                    ? 'CONNECTING...'
-                    : (_isConnected ? 'CONNECTED · 탭하여 해제' : 'DISCONNECTED · 탭하여 연결'),
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.6,
-                  color: _isBusy
-                      ? const Color(0xFFF59E0B)
-                      : (_isConnected ? const Color(0xFF4ADE80) : _textMuted),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _fmtDur(_uptime),
-                style: _monoStyle.copyWith(
-                  fontSize: 18,
-                  color: _isConnected ? _textPrimary : _textMuted,
-                ),
-              ),
-              const SizedBox(height: 24),
-              InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => setState(() => _navIdx = 2),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: _bgCanvas,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: _borderSubtle),
-                  ),
-                  child: Row(
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _regionPill(_selectedNode?.region ?? 'KR'),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      Text(
+                        _selectedNode?.name ?? '게이트웨이 선택',
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                      ),
+                      const SizedBox(height: 1),
+                      Text.rich(
+                        TextSpan(
+                          style: _monoStyle.copyWith(fontSize: 11.5, color: _textMuted),
                           children: [
-                            Text(
-                              _selectedNode?.name ?? '게이트웨이 선택',
-                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                            TextSpan(
+                              text: dvpnKindLabel(_dvpnKind),
+                              style: TextStyle(color: dvpnKindColor(_dvpnKind)),
                             ),
-                            Text(
-                              _isConnected && _session != null
-                                  ? '할당 ${_session!.assignedIp}'
-                                  : (_selectedNode?.host ?? '—'),
-                              style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+                            TextSpan(
+                              text: ' · ${_isConnected && _session != null ? '할당 ${_session!.assignedIp}' : (_selectedNode?.host ?? '—')}',
                             ),
                           ],
                         ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                      Text(
-                        _selectedNode != null && _pings[_selectedNode!.id] != null
-                            ? '${_pings[_selectedNode!.id]} ms'
-                            : '—',
-                        style: _monoStyle.copyWith(fontSize: 11.5, color: _textSecondary),
-                      ),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.chevron_right_rounded, size: 18, color: _textMuted),
                     ],
                   ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  ping != null ? '$ping ms' : '—',
+                  style: _monoStyle.copyWith(fontSize: 13, color: _textSecondary),
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right_rounded, size: 18, color: _textMuted),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        Container(
+          decoration: BoxDecoration(
+            color: _bgSurface,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: _borderSubtle),
+          ),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 6, 12),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('외부 공인 IPv4', style: TextStyle(fontSize: 12, color: _textMuted)),
+                        const SizedBox(height: 4),
+                        Text(_publicIp, style: _monoStyle.copyWith(fontSize: 16, fontWeight: FontWeight.w500)),
+                      ],
+                    ),
+                    IconButton(
+                      onPressed: _refreshIp,
+                      icon: const Icon(Icons.refresh_rounded, size: 18, color: _textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1, color: _borderSubtle),
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _metricCell('다운로드', '${_rxKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_rxBytes)}'),
+                    ),
+                    const VerticalDivider(width: 1, color: _borderSubtle),
+                    Expanded(
+                      child: _metricCell('업로드', '${_txKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_txBytes)}'),
+                    ),
+                  ],
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            color: _bgSurface,
-            borderRadius: BorderRadius.circular(13),
-            border: Border.all(color: _borderSubtle),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('외부 공인 IPv4', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                  const SizedBox(height: 4),
-                  Text(_publicIp, style: _monoStyle.copyWith(fontSize: 15.5, fontWeight: FontWeight.w600)),
-                ],
-              ),
-              IconButton(
-                onPressed: _refreshIp,
-                icon: const Icon(Icons.refresh_rounded, size: 18, color: _textSecondary),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _metricBox('다운로드', '${_rxKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_rxBytes)}'),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _metricBox('업로드', '${_txKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_txBytes)}'),
-            ),
-          ],
-        ),
       ],
+    );
+  }
+
+  /// 박스 없이 카드 안에서 구분선으로만 나뉘는 지표 칸
+  Widget _metricCell(String label, String value, String sub) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: const TextStyle(fontSize: 12, color: _textMuted)),
+          const SizedBox(height: 4),
+          Text(value, style: _monoStyle.copyWith(fontSize: 16, fontWeight: FontWeight.w500)),
+          const SizedBox(height: 2),
+          Text(sub, style: _monoStyle.copyWith(fontSize: 11.5, color: _textMuted)),
+        ],
+      ),
     );
   }
 
@@ -1707,13 +1813,17 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   }
 
   Widget _buildServersView() {
+    final p2p = List<DvpnP2pNode>.of(_dvpnP2pNodes)
+      ..sort((a, b) => _dvpnSort == DvpnP2pSort.rtt
+          ? a.rttMs.compareTo(b.rttMs)
+          : (b.downMbps + b.upMbps).compareTo(a.downMbps + a.upMbps));
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('VPN 게이트웨이', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            const Text('VPN 게이트웨이', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
             TextButton.icon(
               onPressed: _loadNodes,
               icon: const Icon(Icons.refresh_rounded, size: 15),
@@ -1721,50 +1831,79 @@ class _MainWorkspaceState extends State<MainWorkspace> {
             ),
           ],
         ),
-        const SizedBox(height: 8),
-        ..._nodes.map((n) {
-          final sel = _selectedNode?.id == n.id;
-          final ms = _pings[n.id];
-          return GestureDetector(
-            onTap: () async {
-              setState(() {
-                _selectedNode = n;
-                _navIdx = 0;
-              });
-              if (_isConnected) await _connect(n);
-            },
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: sel ? _accentGreen.withValues(alpha: 0.06) : _bgSurface,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: sel ? _accentGreen.withValues(alpha: 0.5) : _borderSubtle,
-                ),
-              ),
-              child: Row(
-                children: [
-                  _regionPill(n.region),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(n.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
-                        Text(n.endpoint, style: _monoStyle.copyWith(fontSize: 11, color: _textMuted)),
-                      ],
-                    ),
-                  ),
-                  Text(
-                    ms != null ? '$ms ms' : '—',
-                    style: _monoStyle.copyWith(fontSize: 12, color: _textSecondary),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }),
+        const SizedBox(height: 4),
+        DvpnPreviewBar(
+          tunnelKind: _dvpnKind,
+          noP2p: _dvpnNoP2p,
+          onToggleKind: () => setState(() {
+            _dvpnKind = _dvpnKind == DvpnTunnelKind.p2p ? DvpnTunnelKind.cloud : DvpnTunnelKind.p2p;
+          }),
+          onToggleNoP2p: () => setState(() => _dvpnNoP2p = !_dvpnNoP2p),
+          onBalance: (v) {
+            setState(() => _dvpnBalance = v);
+            if (v <= 0) {
+              if (_dvpnDraining) {
+                _dvpnForceStop();
+              } else {
+                showDvpnDepletedDialog(context, onEarn: _dvpnShowShareInfo);
+              }
+            }
+          },
+        ),
+        DvpnNodeFilterChips(
+          value: _dvpnFilter,
+          counts: {
+            DvpnNodeFilter.all: _dvpnP2pNodes.length + _nodes.length,
+            DvpnNodeFilter.p2p: _dvpnP2pNodes.length,
+            DvpnNodeFilter.cloud: _nodes.length,
+          },
+          onChanged: (f) => setState(() => _dvpnFilter = f),
+        ),
+        if (_dvpnFilter != DvpnNodeFilter.cloud && p2p.isNotEmpty)
+          DvpnSortToggle(value: _dvpnSort, onChanged: (v) => setState(() => _dvpnSort = v)),
+        if (_dvpnFilter != DvpnNodeFilter.cloud && p2p.isEmpty)
+          DvpnEmptyP2p(onShowCloud: () => setState(() => _dvpnFilter = DvpnNodeFilter.cloud)),
+        if (_dvpnFilter != DvpnNodeFilter.cloud)
+          ...p2p.map((n) => DvpnNodeRow(
+                region: n.region,
+                name: n.name,
+                p2p: true,
+                addr: n.endpoint.replaceFirst('myst://', ''),
+                rttMs: n.rttMs,
+                downMbps: n.downMbps,
+                upMbps: n.upMbps,
+                lossPct: n.lossPct,
+                cost: n.owned ? '0 P' : '1 P / 10 MB',
+                costOwned: n.owned,
+                onTap: () {
+                  // P2P 노드는 백엔드 연동 전 — 화면 미리보기만 (서버 줄 라벨이 P2P로 바뀜)
+                  setState(() {
+                    _dvpnKind = DvpnTunnelKind.p2p;
+                    _navIdx = 0;
+                  });
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('P2P 노드는 백엔드 연동 전이라 화면 미리보기만 가능합니다.')),
+                  );
+                },
+              )),
+        if (_dvpnFilter != DvpnNodeFilter.p2p)
+          ..._nodes.map((n) => DvpnNodeRow(
+                region: n.region,
+                name: n.name,
+                p2p: false,
+                addr: n.host,
+                rttMs: _pings[n.id],
+                cost: '무료',
+                selected: _selectedNode?.id == n.id,
+                onTap: () async {
+                  setState(() {
+                    _selectedNode = n;
+                    _dvpnKind = DvpnTunnelKind.cloud;
+                    _navIdx = 0;
+                  });
+                  if (_isConnected) await _connect(n);
+                },
+              )),
       ],
     );
   }
@@ -1938,44 +2077,6 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       ),
     );
     passCtrl.dispose();
-  }
-
-  Widget _regionPill(String code) {
-    return Container(
-      width: 32,
-      height: 22,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: _bgElevated,
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: _borderSubtle),
-      ),
-      child: Text(
-        code.toUpperCase(),
-        style: _monoStyle.copyWith(fontSize: 11, fontWeight: FontWeight.w700),
-      ),
-    );
-  }
-
-  Widget _metricBox(String label, String val, String sub) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: _bgSurface,
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _borderSubtle),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: const TextStyle(fontSize: 11.5, color: _textMuted)),
-          const SizedBox(height: 6),
-          Text(val, style: _monoStyle.copyWith(fontSize: 15, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 3),
-          Text(sub, style: _monoStyle.copyWith(fontSize: 11, color: _textMuted)),
-        ],
-      ),
-    );
   }
 }
 
