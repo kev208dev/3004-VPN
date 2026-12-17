@@ -1139,7 +1139,10 @@ class _MainWorkspaceState extends State<MainWorkspace> {
 
   Future<void> _loadNodes() async {
     try {
-      final list = await widget.api.listNodes();
+      final rawList = await widget.api.listNodes();
+      final list = rawList
+          .where((n) => n.endpoint != 'p2p:0' && n.host != 'p2p' && !n.id.startsWith('p2p-'))
+          .toList();
       if (!mounted) return;
       setState(() {
         _nodes = list;

@@ -262,6 +262,11 @@ function generateClientX25519Keypair(): { clientPrivateKey: string; clientPublic
 }
 
 const SECRET_PREFIX = 'enc:v1:';
+const WG_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+function isValidWireGuardKey(value: string | null | undefined): boolean {
+  return Boolean(value && WG_KEY_RE.test(value.trim()));
+}
 
 function encryptSecret(plain: string | null | undefined): string | null | undefined {
   if (!plain) return plain;
@@ -282,12 +287,21 @@ function decryptSecret(stored: string | null | undefined): {
 } {
   if (!stored) return { value: stored, needsMigration: false };
   if (stored.startsWith(SECRET_PREFIX)) {
-    try {
-      const buf = Buffer.from(stored.slice(SECRET_PREFIX.length), 'base64');
-      return { value: safeStorage.decryptString(buf), needsMigration: false };
-    } catch {
+    let cur = stored;
+    let unwrapped = 0;
+    while (cur.startsWith(SECRET_PREFIX) && unwrapped < 4) {
+      try {
+        const buf = Buffer.from(cur.slice(SECRET_PREFIX.length), 'base64');
+        cur = safeStorage.decryptString(buf);
+        unwrapped += 1;
+      } catch {
+        return { value: null, needsMigration: true };
+      }
+    }
+    if (cur.startsWith(SECRET_PREFIX)) {
       return { value: null, needsMigration: true };
     }
+    return { value: cur, needsMigration: unwrapped > 1 };
   }
   let canEncrypt = false;
   try {
@@ -322,11 +336,25 @@ function loadSettings(): PersistedSettings {
       merged.clientPrivateKey = decPriv.value ?? undefined;
 
       let dirty = decToken.needsMigration || decPriv.needsMigration;
-      if (!merged.clientPrivateKey || !merged.clientPublicKey) {
+      if (!isValidWireGuardKey(merged.clientPrivateKey) || !isValidWireGuardKey(merged.clientPublicKey)) {
         const kp = generateClientX25519Keypair();
         merged.clientPrivateKey = kp.clientPrivateKey;
         merged.clientPublicKey = kp.clientPublicKey;
+        // Clear any stale cached configs tied to the unreadable/corrupt keypair
+        merged.cachedSessions = {};
         dirty = true;
+      }
+      if (merged.cachedSessions && typeof merged.cachedSessions === 'object') {
+        const cleanedSessions: Record<string, unknown> = {};
+        for (const [nid, sess] of Object.entries(merged.cachedSessions)) {
+          const cfg = (sess as { config?: string } | null)?.config;
+          if (typeof cfg === 'string' && cfg.includes(SECRET_PREFIX)) {
+            dirty = true;
+            continue;
+          }
+          cleanedSessions[nid] = sess;
+        }
+        merged.cachedSessions = cleanedSessions as PersistedSettings['cachedSessions'];
       }
       if (dirty) {
         saveSettings(merged);
@@ -1269,7 +1297,18 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
   const tunnelDir = path.join(app.getPath('userData'), 'tunnels');
   fs.mkdirSync(tunnelDir, { recursive: true });
 
-  const normalizedConfig = normalizeWireGuardConfig(configText);
+  let sanitizedConfig = configText;
+  if (sanitizedConfig.includes(SECRET_PREFIX) || sanitizedConfig.includes('<CLIENT_LOCAL_PRIVATE_KEY>')) {
+    const liveSettings = loadSettings();
+    if (isValidWireGuardKey(liveSettings.clientPrivateKey)) {
+      sanitizedConfig = sanitizedConfig
+        .replace(/PrivateKey\s*=\s*enc:v1:[^\r\n]+/gi, `PrivateKey = ${liveSettings.clientPrivateKey}`)
+        .replace(/<CLIENT_LOCAL_PRIVATE_KEY>/g, liveSettings.clientPrivateKey!);
+    } else {
+      throw new Error('로컬 WireGuard 키가 손상되어 재발급이 필요합니다. 앱을 재시작 후 다시 연결해 주세요.');
+    }
+  }
+  const normalizedConfig = normalizeWireGuardConfig(sanitizedConfig);
 
   try {
     if (process.platform === 'win32') {

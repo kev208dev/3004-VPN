@@ -500,7 +500,10 @@ export const App: React.FC = () => {
     async (apiUrl: string, token: string, manual = false) => {
       setPingingNodes(true);
       try {
-        const list = await apiClient.listNodes(apiUrl, token);
+        const rawList = await apiClient.listNodes(apiUrl, token);
+        const list = rawList.filter(
+          (n) => n.endpoint !== 'p2p:0' && n.host !== 'p2p' && !n.id.startsWith('p2p-')
+        );
         setNodes(list);
         await patchSettings({
           cachedNodes: list,

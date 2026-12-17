@@ -146,3 +146,7 @@ class ControlPlaneDB:
                 c.execute(
                     "UPDATE nodes SET name = '대한민국 · 3004 본사' WHERE is_local = 1 AND name = '대한민국 · 삼천포 홈'"
                 )
+            # Clean up any leftover P2P test nodes (`p2p:0`) so traditional 3004-VPN only lists real WireGuard gateways
+            c.execute(
+                "DELETE FROM nodes WHERE is_local = 0 AND (endpoint = 'p2p:0' OR endpoint LIKE 'p2p:%' OR id LIKE 'p2p-%')"
+            )
