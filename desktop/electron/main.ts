@@ -1078,7 +1078,12 @@ async function windowsTunnelServiceExists(): Promise<boolean> {
   try {
     await execFileAsync('sc.exe', ['query', 'WireGuardTunnel$3004VPN'], { windowsHide: true });
     return true;
-  } catch {
+  } catch (err) {
+    const code = (err as { code?: number | string } | null)?.code;
+    // 1060 = ERROR_SERVICE_DOES_NOT_EXIST
+    if (code === 1060) return false;
+    // 5 = ERROR_ACCESS_DENIED (service exists, requires elevated privileges to query/control)
+    if (code === 5) return true;
     return false;
   }
 }
@@ -1221,6 +1226,10 @@ async function ensureWindowsWireGuardInstalled(): Promise<string> {
 }
 
 async function runWindowsWireGuardElevated(args: string[], autoInstall = false): Promise<void> {
+  const isUninstall = args[0] === '/uninstalltunnelservice';
+  if (isUninstall && !(await windowsTunnelServiceExists())) {
+    return;
+  }
   const wgExe = autoInstall ? await ensureWindowsWireGuardInstalled() : findWindowsWireGuardExe();
   if (!wgExe) {
     state.toolMissing = true;
@@ -1229,11 +1238,21 @@ async function runWindowsWireGuardElevated(args: string[], autoInstall = false):
   try {
     await execFileAsync(wgExe, args, { windowsHide: true });
   } catch {
+    if (isUninstall && !(await windowsTunnelServiceExists())) {
+      return;
+    }
     // Fallback UAC elevation only if launched without admin manifest
     const escapedArgs = args.map((a) => `\`"${a.replace(/"/g, '')}\`"`).join(',');
     const psCmd = `Start-Process -FilePath "${wgExe}" -ArgumentList ${escapedArgs} -Verb RunAs -Wait -WindowStyle Hidden`;
     await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psCmd], { windowsHide: true });
   }
+}
+
+async function uninstallWindowsTunnelServiceIfPresent(): Promise<void> {
+  if (!(await windowsTunnelServiceExists())) {
+    return;
+  }
+  await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN'], false).catch(() => undefined);
 }
 
 async function startWireGuardTunnel(configText: string, assignedIp: string, nodeName: string): Promise<TunnelRuntimeState> {
@@ -1258,9 +1277,7 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
       const confPath = path.join(tunnelDir, '3004VPN.conf');
       fs.writeFileSync(confPath, normalizedConfig, { encoding: 'ascii', mode: 0o600 });
       activeConfPath = confPath;
-      if (await windowsTunnelServiceExists()) {
-        await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN'], false).catch(() => undefined);
-      }
+      await uninstallWindowsTunnelServiceIfPresent();
       await runWindowsWireGuardElevated(['/installtunnelservice', confPath], true);
     } else if (process.platform === 'darwin') {
       const wgQuick = findMacBinary('wg-quick');
@@ -1318,7 +1335,7 @@ async function stopWireGuardTunnel(silent = false): Promise<TunnelRuntimeState> 
 
   try {
     if (process.platform === 'win32') {
-      await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN']).catch(() => undefined);
+      await uninstallWindowsTunnelServiceIfPresent();
     } else if (process.platform === 'darwin') {
       if (await isMacHelperReady()) {
         await invokeMacHelper('down').catch(() => undefined);
@@ -1346,7 +1363,7 @@ async function repairNetworkState(): Promise<boolean> {
     await ensureMacPrivilegedHelper();
     await invokeMacHelper('repair');
   } else if (process.platform === 'win32') {
-    await runWindowsWireGuardElevated(['/uninstalltunnelservice', '3004VPN']).catch(() => undefined);
+    await uninstallWindowsTunnelServiceIfPresent();
     await execFileAsync('ipconfig.exe', ['/flushdns'], { windowsHide: true }).catch(() => undefined);
   }
   state.connected = false;

@@ -78,7 +78,7 @@ export function formatReleaseDate(iso: string | null): string | null {
 
 export function useLatestRelease(): ReleaseInfo {
   const [info, setInfo] = useState<ReleaseInfo>({
-    version: 'v1.5.9',
+    version: 'v1.5.10',
     publishedAt: null,
     releasePageUrl: `https://github.com/${REPO}/releases/latest`,
     downloads: DEFAULT_DOWNLOADS,
@@ -132,7 +132,7 @@ export function useLatestRelease(): ReleaseInfo {
             ? rawTag.startsWith('v')
               ? rawTag
               : `v${rawTag}`
-            : 'v1.5.9';
+            : 'v1.5.10';
 
         setInfo({
           version,
