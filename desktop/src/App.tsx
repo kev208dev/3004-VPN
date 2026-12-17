@@ -1696,7 +1696,7 @@ export const App: React.FC = () => {
                                       <span
                                         className={`status-dot ${d.enabled && d.online ? 'online' : ''}`}
                                       />
-                                      {!d.enabled ? '차단됨' : d.online ? '접속 중' : '대기'}
+                                      {!d.enabled ? '차단됨' : d.online ? '온라인' : '오프라인'}
                                     </span>
                                   </td>
                                   <td className="mono cell-nowrap">
@@ -2508,7 +2508,7 @@ export const App: React.FC = () => {
                                 <span
                                   className={`status-dot ${d.enabled && d.online ? 'online' : ''}`}
                                 />
-                                {!d.enabled ? '차단됨' : d.online ? '활성' : '유휴'}
+                                {!d.enabled ? '차단됨' : d.online ? '온라인' : '오프라인'}
                               </span>
                             </td>
                             <td className="mono cell-nowrap">

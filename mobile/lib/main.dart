@@ -1770,7 +1770,7 @@ class _MainWorkspaceState extends State<MainWorkspace> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '$ip · ${!enabled ? '차단됨' : (online ? '접속 중' : '대기')} · ↓${_fmtBytes(rx)} ↑${_fmtBytes(tx)}',
+                        '$ip · ${!enabled ? '차단됨' : (online ? '온라인' : '오프라인')} · ↓${_fmtBytes(rx)} ↑${_fmtBytes(tx)}',
                         style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
                       ),
                     ],
