@@ -35,7 +35,7 @@ const _textSecondary = Color(0xFFA1A1AA);
 const _textMuted = Color(0xFF71717A);
 
 const _monoStyle = TextStyle(
-  fontFamily: 'monospace',
+  fontFamily: 'SUIT',
   fontFeatures: [FontFeature.tabularFigures()],
 );
 
@@ -128,6 +128,7 @@ class Vpn3004App extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
+        fontFamily: 'SUIT',
         scaffoldBackgroundColor: _bgCanvas,
         colorScheme: const ColorScheme.dark(
           primary: _textPrimary,
