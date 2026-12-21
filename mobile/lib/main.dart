@@ -12,6 +12,8 @@ import 'models/vpn_models.dart';
 import 'services/api_service.dart';
 import 'services/secure_store.dart';
 import 'services/vpn_engine.dart';
+import 'widgets/admin_tab.dart';
+import 'widgets/visual_widgets.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -327,6 +329,24 @@ class _RootShellState extends State<RootShell> {
     setState(() => _tunnelMode = mode);
   }
 
+  Future<void> _updateApiUrl(String newUrl) async {
+    final normalized = ApiService.normalizeBaseUrl(newUrl);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('api_url', normalized);
+    setState(() {
+      _apiUrl = normalized;
+      _api = ApiService(baseUrl: normalized, token: _api.token);
+    });
+  }
+
+  Future<void> _updateAuthToken(String newToken) async {
+    final prefs = await SharedPreferences.getInstance();
+    await SecureStore.writeAuthToken(newToken, prefs);
+    setState(() {
+      _api = ApiService(baseUrl: _apiUrl, token: newToken);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_initializing) {
@@ -346,6 +366,7 @@ class _RootShellState extends State<RootShell> {
     }
     return MainWorkspace(
       api: _api,
+      apiUrl: _apiUrl,
       vpnEngine: _vpnEngine,
       user: _user!,
       deviceUid: _deviceUid,
@@ -354,6 +375,8 @@ class _RootShellState extends State<RootShell> {
       tunnelMode: _tunnelMode,
       onToggleAutoReconnect: _updateAutoReconnect,
       onChangeTunnelMode: _updateTunnelMode,
+      onChangeApiUrl: _updateApiUrl,
+      onTokenUpdated: _updateAuthToken,
       onLogout: _logout,
       onAccountDeleted: _onAccountDeleted,
     );
@@ -1048,6 +1071,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
 class MainWorkspace extends StatefulWidget {
   final ApiService api;
+  final String apiUrl;
   final MobileVpnEngine vpnEngine;
   final UserProfile user;
   final String deviceUid;
@@ -1056,12 +1080,15 @@ class MainWorkspace extends StatefulWidget {
   final String tunnelMode;
   final Future<void> Function(bool) onToggleAutoReconnect;
   final Future<void> Function(String) onChangeTunnelMode;
+  final Future<void> Function(String) onChangeApiUrl;
+  final Future<void> Function(String) onTokenUpdated;
   final Future<void> Function() onLogout;
   final Future<void> Function() onAccountDeleted;
 
   const MainWorkspace({
     super.key,
     required this.api,
+    required this.apiUrl,
     required this.vpnEngine,
     required this.user,
     required this.deviceUid,
@@ -1070,6 +1097,8 @@ class MainWorkspace extends StatefulWidget {
     required this.tunnelMode,
     required this.onToggleAutoReconnect,
     required this.onChangeTunnelMode,
+    required this.onChangeApiUrl,
+    required this.onTokenUpdated,
     required this.onLogout,
     required this.onAccountDeleted,
   });
@@ -1086,18 +1115,29 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   final Map<String, int?> _pings = {};
   List<Map<String, dynamic>> _myDevices = [];
   bool _loadingMyDevices = false;
+  String _deviceFilter = 'all';
+  int? _busyMyDeviceId;
 
   bool _isConnected = false;
   bool _isBusy = false;
   ConnectSession? _session;
   String _publicIp = '—';
+  bool _ipRefreshing = false;
+  bool _pingingNodes = false;
   DateTime? _connectedSince;
   Duration _uptime = Duration.zero;
 
-  double _rxKbps = 0;
-  double _txKbps = 0;
+  double _rxBps = 0;
+  double _txBps = 0;
   int _rxBytes = 0;
   int _txBytes = 0;
+  final List<double> _speedHistory = List<double>.filled(24, 0, growable: true);
+
+  late final TextEditingController _gatewayUrlCtrl;
+  final TextEditingController _curPwCtrl = TextEditingController();
+  final TextEditingController _newPwCtrl = TextEditingController();
+  bool _savingUrl = false;
+  bool _savingPw = false;
 
   StreamSubscription<VpnStage>? _stageSub;
   Timer? _ticker;
@@ -1105,13 +1145,18 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   @override
   void initState() {
     super.initState();
+    _gatewayUrlCtrl = TextEditingController(text: widget.apiUrl);
     _stageSub = widget.vpnEngine.stageStream.listen((st) {
       if (!mounted) return;
       final conn = st == VpnStage.connected;
       setState(() {
         _isConnected = conn;
         _connectedSince = conn ? (_connectedSince ?? DateTime.now()) : null;
-        if (!conn) _uptime = Duration.zero;
+        if (!conn) {
+          _uptime = Duration.zero;
+          _rxBps = 0;
+          _txBps = 0;
+        }
       });
       if (conn) _refreshIp();
     });
@@ -1120,24 +1165,46 @@ class _MainWorkspaceState extends State<MainWorkspace> {
   }
 
   @override
+  void didUpdateWidget(covariant MainWorkspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.apiUrl != widget.apiUrl && _gatewayUrlCtrl.text != widget.apiUrl) {
+      _gatewayUrlCtrl.text = widget.apiUrl;
+    }
+  }
+
+  @override
   void dispose() {
     _stageSub?.cancel();
     _ticker?.cancel();
+    _gatewayUrlCtrl.dispose();
+    _curPwCtrl.dispose();
+    _newPwCtrl.dispose();
     super.dispose();
+  }
+
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _initData() async {
     await _loadNodes();
     await _loadMyDevices();
     final already = await widget.vpnEngine.checkConnected();
-    if (mounted) setState(() => _isConnected = already);
+    if (mounted) {
+      setState(() {
+        _isConnected = already;
+        if (already) _connectedSince ??= DateTime.now();
+      });
+    }
     await _refreshIp();
     if (!already && widget.autoReconnect && _selectedNode != null) {
       await _connect();
     }
   }
 
-  Future<void> _loadNodes() async {
+  Future<void> _loadNodes({bool manual = false}) async {
+    if (mounted) setState(() => _pingingNodes = true);
     try {
       final rawList = await widget.api.listNodes();
       final list = rawList
@@ -1146,33 +1213,49 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       if (!mounted) return;
       setState(() {
         _nodes = list;
-        _selectedNode ??= list.isNotEmpty ? list.first : null;
+        if (_selectedNode == null || !list.any((n) => n.id == _selectedNode!.id)) {
+          _selectedNode = list.isNotEmpty ? list.first : null;
+        }
       });
       for (final n in list) {
         final ms = await widget.api.measurePingMs(n);
         if (mounted) setState(() => _pings[n.id] = ms);
       }
-    } catch (_) {}
+      if (manual) _showSnack('전체 노드 지연시간 측정이 완료되었습니다.');
+    } catch (e) {
+      if (manual) _showSnack(e.toString());
+    } finally {
+      if (mounted) setState(() => _pingingNodes = false);
+    }
   }
 
-  Future<void> _loadMyDevices() async {
+  Future<void> _loadMyDevices({bool manual = false}) async {
     if (mounted) setState(() => _loadingMyDevices = true);
     try {
       final list = await widget.api.listMyDevices();
       if (mounted) setState(() => _myDevices = list);
-    } catch (_) {
+      if (manual) _showSnack('내 기기 목록을 갱신했습니다.');
+    } catch (e) {
+      if (manual) _showSnack(e.toString());
     } finally {
       if (mounted) setState(() => _loadingMyDevices = false);
     }
   }
 
-  Future<void> _refreshIp() async {
-    final ip = await widget.api.fetchPublicIp();
-    if (mounted) setState(() => _publicIp = ip);
+  Future<void> _refreshIp({bool manual = false}) async {
+    if (mounted) setState(() => _ipRefreshing = true);
+    try {
+      final ip = await widget.api.fetchPublicIp();
+      if (mounted) setState(() => _publicIp = ip);
+      if (manual) _showSnack('공인 IP 정보가 갱신되었습니다.');
+    } finally {
+      if (mounted) setState(() => _ipRefreshing = false);
+    }
   }
 
   int _tickSeq = 0;
   bool _pingBusy = false;
+  bool _statsBusy = false;
 
   Future<void> _onTick() async {
     if (!mounted) return;
@@ -1199,27 +1282,39 @@ class _MainWorkspaceState extends State<MainWorkspace> {
 
     if (!_isConnected || _connectedSince == null) return;
     setState(() => _uptime = DateTime.now().difference(_connectedSince!));
-    if (widget.user.isAdmin && _session != null && _uptime.inSeconds % 3 == 0) {
-      try {
-        final ov = await widget.api.getAdminOverview();
-        final devs = ov['devices'] as List<dynamic>? ?? [];
-        for (final raw in devs) {
-          final d = raw as Map<String, dynamic>;
-          if (d['id'] == _session!.deviceId) {
-            final rx = (d['rx_bytes'] as num? ?? 0).toInt();
-            final tx = (d['tx_bytes'] as num? ?? 0).toInt();
-            if (mounted) {
-              setState(() {
-                _rxKbps = max(0, (rx - _rxBytes) / 3072.0);
-                _txKbps = max(0, (tx - _txBytes) / 3072.0);
-                _rxBytes = rx;
-                _txBytes = tx;
-              });
+
+    // Poll live RX/TX traffic for ALL users (admin & member) every 3 seconds via /api/v1/my-devices
+    if (_uptime.inSeconds % 3 == 0 && !_statsBusy) {
+      _statsBusy = true;
+      unawaited(() async {
+        try {
+          final list = await widget.api.listMyDevices();
+          for (final d in list) {
+            final matchesId = _session != null && d['id'] == _session!.deviceId;
+            final matchesUid = (d['device_uid'] ?? '').toString() == widget.deviceUid;
+            if (matchesId || matchesUid) {
+              final rx = (d['rx_bytes'] as num? ?? 0).toInt();
+              final tx = (d['tx_bytes'] as num? ?? 0).toInt();
+              final nextRxBps = _rxBytes > 0 ? max(0.0, (rx - _rxBytes) / 3.0) : 0.0;
+              final nextTxBps = _txBytes > 0 ? max(0.0, (tx - _txBytes) / 3.0) : 0.0;
+              if (mounted) {
+                setState(() {
+                  _rxBps = nextRxBps;
+                  _txBps = nextTxBps;
+                  _rxBytes = rx;
+                  _txBytes = tx;
+                  _speedHistory.removeAt(0);
+                  _speedHistory.add(nextRxBps / 1024.0);
+                });
+              }
+              break;
             }
-            break;
           }
+        } catch (_) {
+        } finally {
+          _statsBusy = false;
         }
-      } catch (_) {}
+      }());
     }
   }
 
@@ -1250,17 +1345,13 @@ class _MainWorkspaceState extends State<MainWorkspace> {
         }
         await Future<void>.delayed(const Duration(seconds: 2));
         await _refreshIp();
-      } catch (_) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('프로필이 준비되었습니다. 설정 탭에서 WireGuard 앱으로 공유할 수 있습니다.')),
-          );
-        }
+        await _loadMyDevices();
+      } catch (e) {
+        final msg = e.toString().replaceFirst('Exception: ', '');
+        _showSnack(msg.isNotEmpty ? msg : '터널 연결을 시작하지 못했습니다. 설정 탭에서 .conf 파일을 공유할 수 있습니다.');
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
-      }
+      _showSnack(e.toString());
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
@@ -1276,8 +1367,8 @@ class _MainWorkspaceState extends State<MainWorkspace> {
           _isConnected = false;
           _connectedSince = null;
           _uptime = Duration.zero;
-          _rxKbps = 0;
-          _txKbps = 0;
+          _rxBps = 0;
+          _txBps = 0;
         });
       }
       await Future<void>.delayed(const Duration(seconds: 1));
@@ -1292,12 +1383,6 @@ class _MainWorkspaceState extends State<MainWorkspace> {
     return '${two(d.inHours)}:${two(d.inMinutes.remainder(60))}:${two(d.inSeconds.remainder(60))}';
   }
 
-  String _fmtBytes(int b) {
-    if (b < 1024) return '$b B';
-    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-    return '${(b / (1024 * 1024)).toStringAsFixed(2)} MB';
-  }
-
   @override
   Widget build(BuildContext context) {
     final tabs = <Widget>[
@@ -1305,200 +1390,167 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       _buildMyDevicesView(),
       _buildServersView(),
       _buildSettingsView(),
-      if (widget.user.isAdmin) AdminTabView(api: widget.api),
+      if (widget.user.isAdmin) AdminTabView(api: widget.api, currentUser: widget.user),
     ];
 
-    final navLabels = <(String, IconData)>[
-      ('연결', Icons.shield_outlined),
-      ('기기', Icons.devices_rounded),
-      ('서버', Icons.language_rounded),
-      ('설정', Icons.tune_rounded),
-      if (widget.user.isAdmin) ('관리', Icons.terminal_rounded),
+    final navItems = <(String, String, IconData)>[
+      ('연결', '연결', Icons.shield_outlined),
+      ('내 기기', '기기', Icons.devices_rounded),
+      ('서버 목록', '서버', Icons.language_rounded),
+      ('환경설정', '설정', Icons.tune_rounded),
+      if (widget.user.isAdmin) ('관리 콘솔', '관리', Icons.terminal_rounded),
     ];
 
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Unified Top Navigation Header (matching Desktop v1.4)
-            Container(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-              decoration: const BoxDecoration(
-                color: Color(0xE60E0E12),
-                border: Border(bottom: BorderSide(color: _borderSubtle)),
-              ),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      const BrandShieldMark(size: 24),
-                      const SizedBox(width: 9),
-                      const Text(
-                        '3004 VPN',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: -0.2),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: _isBusy
-                              ? const Color(0xFFF59E0B)
-                              : (_isConnected ? _accentGreen : _textMuted),
-                          boxShadow: _isConnected
-                              ? const [BoxShadow(color: Color(0xAA22C55E), blurRadius: 8)]
-                              : const [],
-                        ),
-                      ),
-                      const Spacer(),
-                      PopupMenuButton<String>(
-                        color: const Color(0xFF16161C),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          side: const BorderSide(color: _borderStrong),
-                        ),
-                        onSelected: (v) {
-                          if (v == 'logout') widget.onLogout();
-                        },
-                        itemBuilder: (_) => [
-                          PopupMenuItem<String>(
-                            enabled: false,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 680;
+        return Scaffold(
+          body: SafeArea(
+            child: Column(
+              children: [
+                // Unified Top Navigation Header (single bar on tablet/wide like Desktop, compact 2-row on phone)
+                Container(
+                  padding: EdgeInsets.fromLTRB(16, isWide ? 10 : 10, 16, isWide ? 10 : 12),
+                  decoration: const BoxDecoration(
+                    color: Color(0xE60E0E12),
+                    border: Border(bottom: BorderSide(color: _borderSubtle)),
+                  ),
+                  child: isWide
+                      ? Row(
+                          children: [
+                            _buildBrandHeader(),
+                            const SizedBox(width: 16),
+                            Expanded(
+                              child: Center(
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 520),
+                                  child: _buildNavPillBar(navItems, useFullLabels: true),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 16),
+                            _buildAccountPill(),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            Row(
                               children: [
-                                Text(
-                                  widget.user.username,
-                                  style: const TextStyle(
-                                    color: _textPrimary,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                Text(
-                                  widget.user.isAdmin ? 'Administrator' : 'Member',
-                                  style: const TextStyle(color: _textMuted, fontSize: 11),
-                                ),
+                                _buildBrandHeader(),
+                                const Spacer(),
+                                _buildAccountPill(),
                               ],
                             ),
-                          ),
-                          const PopupMenuDivider(height: 1),
-                          const PopupMenuItem<String>(
-                            value: 'logout',
-                            child: Text('로그아웃', style: TextStyle(color: Color(0xFFF87171), fontSize: 13)),
-                          ),
-                        ],
-                        child: Container(
-                          padding: const EdgeInsets.fromLTRB(5, 4, 10, 4),
-                          decoration: BoxDecoration(
-                            color: const Color(0x0AFFFFFF),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(color: _borderSubtle),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 20,
-                                height: 20,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: const Color(0xFF272730),
-                                  border: Border.all(color: _borderStrong),
-                                ),
-                                child: Text(
-                                  widget.user.username.isNotEmpty
-                                      ? widget.user.username[0].toUpperCase()
-                                      : 'U',
-                                  style: const TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: _textPrimary,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                widget.user.username,
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: _textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
+                            const SizedBox(height: 11),
+                            _buildNavPillBar(navItems, useFullLabels: false),
+                          ],
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 11),
-                  // Top Segmented Pill Switcher
-                  Container(
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: const Color(0x09FFFFFF),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: _borderSubtle),
-                    ),
-                    child: Row(
-                      children: List.generate(navLabels.length, (idx) {
-                        final active = _navIdx == idx;
-                        final (label, icon) = navLabels[idx];
-                        return Expanded(
-                          child: GestureDetector(
-                            onTap: () => setState(() => _navIdx = idx),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 220),
-                              curve: Curves.easeOutCubic,
-                              padding: const EdgeInsets.symmetric(vertical: 7),
-                              decoration: BoxDecoration(
-                                color: active ? const Color(0xFF24242D) : Colors.transparent,
-                                borderRadius: BorderRadius.circular(7),
-                                border: Border.all(
-                                  color: active
-                                      ? (_isConnected
-                                          ? const Color(0x444ADE80)
-                                          : const Color(0x1EFFFFFF))
-                                      : Colors.transparent,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    icon,
-                                    size: 14,
-                                    color: active ? _textPrimary : _textMuted,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    label,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                                      color: active ? _textPrimary : _textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      }),
+                ),
+                Expanded(
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 200),
+                    child: KeyedSubtree(
+                      key: ValueKey(_navIdx),
+                      child: tabs[_navIdx],
                     ),
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildBrandHeader() {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const BrandShieldMark(size: 24),
+        const SizedBox(width: 9),
+        const Text(
+          '3004 VPN',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: -0.2),
+        ),
+        const SizedBox(width: 8),
+        StatusDot(online: _isConnected, warning: _isBusy, size: 7),
+      ],
+    );
+  }
+
+  Widget _buildAccountPill() {
+    return PopupMenuButton<String>(
+      color: const Color(0xFF16161C),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: _borderStrong),
+      ),
+      onSelected: (v) {
+        if (v == 'logout') widget.onLogout();
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          enabled: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.user.username,
+                style: const TextStyle(
+                  color: _textPrimary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+              Text(
+                widget.user.isAdmin ? 'Administrator' : 'Member',
+                style: const TextStyle(color: _textMuted, fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 1),
+        const PopupMenuItem<String>(
+          value: 'logout',
+          child: Text('로그아웃', style: TextStyle(color: Color(0xFFF87171), fontSize: 13)),
+        ),
+      ],
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(5, 4, 10, 4),
+        decoration: BoxDecoration(
+          color: const Color(0x0AFFFFFF),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: _borderSubtle),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 20,
+              height: 20,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFF272730),
+                border: Border.all(color: _borderStrong),
+              ),
+              child: Text(
+                widget.user.username.isNotEmpty ? widget.user.username[0].toUpperCase() : 'U',
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: _textPrimary,
+                ),
               ),
             ),
-            Expanded(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                child: KeyedSubtree(
-                  key: ValueKey(_navIdx),
-                  child: tabs[_navIdx],
-                ),
+            const SizedBox(width: 6),
+            Text(
+              widget.user.username,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: _textSecondary,
               ),
             ),
           ],
@@ -1507,437 +1559,972 @@ class _MainWorkspaceState extends State<MainWorkspace> {
     );
   }
 
+  Widget _buildNavPillBar(List<(String, String, IconData)> navItems, {required bool useFullLabels}) {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: const Color(0x09FFFFFF),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _borderSubtle),
+      ),
+      child: Row(
+        children: List.generate(navItems.length, (idx) {
+          final active = _navIdx == idx;
+          final (fullLabel, shortLabel, icon) = navItems[idx];
+          return Expanded(
+            child: GestureDetector(
+              onTap: () {
+                setState(() => _navIdx = idx);
+                if (idx == 1) _loadMyDevices();
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                decoration: BoxDecoration(
+                  color: active ? const Color(0xFF24242D) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: active
+                        ? (_isConnected ? const Color(0x444ADE80) : const Color(0x1EFFFFFF))
+                        : Colors.transparent,
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon, size: 14, color: active ? _textPrimary : _textMuted),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        useFullLabels ? fullLabel : shortLabel,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                          color: active ? _textPrimary : _textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
   Widget _buildConnectView() {
     final auroraColor = _isBusy
-        ? const Color(0x30F59E0B)
-        : (_isConnected ? const Color(0x3022C55E) : const Color(0x307C3AED));
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Container(
-          padding: const EdgeInsets.symmetric(vertical: 30, horizontal: 20),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: _borderSubtle),
-            gradient: RadialGradient(
-              center: const Alignment(0, -0.7),
-              radius: 1.1,
-              colors: [auroraColor, _bgSurface],
+        ? const Color(0x2CF59E0B)
+        : (_isConnected ? const Color(0x2C22C55E) : const Color(0x2C7C3AED));
+    final selectedMs = _selectedNode != null ? _pings[_selectedNode!.id] : null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 600;
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+              children: [
+                // Borderless Hero Area matching Desktop v1.5.11
+                Container(
+                  padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 12),
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: const Alignment(0, -0.35),
+                      radius: 0.95,
+                      colors: [auroraColor, Colors.transparent],
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: _isConnected ? _accentGreen.withValues(alpha: 0.12) : _bgCanvas,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: _isConnected ? _accentGreen.withValues(alpha: 0.35) : _borderSubtle,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            StatusDot(online: _isConnected, warning: _isBusy, size: 6),
+                            const SizedBox(width: 7),
+                            Text(
+                              _isBusy
+                                  ? '터널 협상 중'
+                                  : (_isConnected ? 'WireGuard 암호화 활성' : '연결 해제됨'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: _isBusy
+                                    ? const Color(0xFFF59E0B)
+                                    : (_isConnected ? const Color(0xFF4ADE80) : _textSecondary),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                      _ElectricPowerButton(
+                        connected: _isConnected,
+                        connecting: _isBusy,
+                        onTap: _isBusy ? null : (_isConnected ? _disconnect : () => _connect()),
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        _isBusy
+                            ? 'CONNECTING...'
+                            : (_isConnected ? 'CONNECTED · 탭하여 해제' : 'DISCONNECTED · 탭하여 연결'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.7,
+                          color: _isBusy
+                              ? const Color(0xFFF59E0B)
+                              : (_isConnected ? const Color(0xFF4ADE80) : _textMuted),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _fmtDur(_uptime),
+                        style: _monoStyle.copyWith(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w500,
+                          color: _isConnected ? _textPrimary : _textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 22),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 380),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => setState(() => _navIdx = 2),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                            decoration: BoxDecoration(
+                              color: _bgSurface,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _isConnected
+                                    ? const Color(0x5522C55E)
+                                    : const Color(0x44AD6DFF),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                _regionPill(_selectedNode?.region ?? 'KR'),
+                                const SizedBox(width: 11),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        _selectedNode?.name ?? '노드 선택',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                      ),
+                                      Text(
+                                        _isConnected && _session != null
+                                            ? '내부 할당 ${_session!.assignedIp}'
+                                            : (_selectedNode?.host ?? '—'),
+                                        style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                SignalBars(ms: selectedMs),
+                                const SizedBox(width: 8),
+                                Text(
+                                  selectedMs != null ? '$selectedMs ms' : '—',
+                                  style: _monoStyle.copyWith(fontSize: 11.5, color: _textSecondary),
+                                ),
+                                const SizedBox(width: 4),
+                                const Icon(Icons.chevron_right_rounded, size: 17, color: _textMuted),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                // Telemetry Grid: 3-column on tablet/wide (matching Desktop), 1+2 on compact phone
+                if (isWide)
+                  Row(
+                    children: [
+                      Expanded(flex: 12, child: _buildIpMetricCard()),
+                      const SizedBox(width: 12),
+                      Expanded(flex: 10, child: _buildDownloadMetricCard()),
+                      const SizedBox(width: 12),
+                      Expanded(flex: 10, child: _buildUploadMetricCard()),
+                    ],
+                  )
+                else ...[
+                  _buildIpMetricCard(),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(child: _buildDownloadMetricCard()),
+                      const SizedBox(width: 12),
+                      Expanded(child: _buildUploadMetricCard()),
+                    ],
+                  ),
+                ],
+              ],
             ),
           ),
-          child: Column(
+        );
+      },
+    );
+  }
+
+  Widget _buildIpMetricCard() {
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: _bgSurface,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: _borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                decoration: BoxDecoration(
-                  color: _isConnected ? _accentGreen.withValues(alpha: 0.12) : _bgCanvas,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: _isConnected ? _accentGreen.withValues(alpha: 0.35) : _borderSubtle,
-                  ),
-                ),
-                child: Text(
-                  _isBusy
-                      ? '터널 협상 중'
-                      : (_isConnected ? 'WireGuard 암호화 활성' : '연결 해제됨'),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: _isConnected ? const Color(0xFF4ADE80) : _textSecondary,
+              const Text('외부 공인 IPv4', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+              SizedBox(
+                width: 24,
+                height: 24,
+                child: IconButton(
+                  padding: EdgeInsets.zero,
+                  onPressed: _ipRefreshing ? null : () => _refreshIp(manual: true),
+                  icon: Icon(
+                    Icons.refresh_rounded,
+                    size: 15,
+                    color: _ipRefreshing ? _textMuted : _textSecondary,
                   ),
                 ),
               ),
-              const SizedBox(height: 24),
-              _ElectricPowerButton(
-                connected: _isConnected,
-                connecting: _isBusy,
-                onTap: _isBusy ? null : (_isConnected ? _disconnect : () => _connect()),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _publicIp,
+            style: _monoStyle.copyWith(fontSize: 15.5, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            widget.tunnelMode == 'full' ? '전체 트래픽 라우팅' : '내부망 분할 라우팅',
+            style: const TextStyle(fontSize: 11, color: _textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDownloadMetricCard() {
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: _bgSurface,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: _borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.arrow_downward_rounded, size: 12, color: _textMuted),
+                  SizedBox(width: 4),
+                  Text('다운로드', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                ],
               ),
-              const SizedBox(height: 12),
-              Text(
-                _isBusy
-                    ? 'CONNECTING...'
-                    : (_isConnected ? 'CONNECTED · 탭하여 해제' : 'DISCONNECTED · 탭하여 연결'),
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.6,
-                  color: _isBusy
-                      ? const Color(0xFFF59E0B)
-                      : (_isConnected ? const Color(0xFF4ADE80) : _textMuted),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _fmtDur(_uptime),
-                style: _monoStyle.copyWith(
-                  fontSize: 18,
-                  color: _isConnected ? _textPrimary : _textMuted,
-                ),
-              ),
-              const SizedBox(height: 24),
-              InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => setState(() => _navIdx = 2),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: _bgCanvas,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: _borderSubtle),
-                  ),
-                  child: Row(
+              SparklineChart(samples: _speedHistory),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            formatSpeedText(_rxBps),
+            style: _monoStyle.copyWith(fontSize: 15.5, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '누적 ${formatBytesText(_rxBytes)}',
+            style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUploadMetricCard() {
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: _bgSurface,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: _borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.arrow_upward_rounded, size: 12, color: _textMuted),
+              SizedBox(width: 4),
+              Text('업로드', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            formatSpeedText(_txBps),
+            style: _monoStyle.copyWith(fontSize: 15.5, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '누적 ${formatBytesText(_txBytes)}',
+            style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMyDevicesView() {
+    const filterTabs = [
+      ('all', '전체'),
+      ('macos', 'MacBook / macOS'),
+      ('windows', 'Windows'),
+      ('linux', 'Linux'),
+      ('mobile', '모바일'),
+    ];
+    final filtered = _deviceFilter == 'all'
+        ? _myDevices
+        : _myDevices.where((d) {
+            final meta = formatPlatformMeta(
+              (d['platform'] ?? '').toString(),
+              (d['device_name'] ?? '').toString(),
+            );
+            return meta.group == _deviceFilter;
+          }).toList();
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _regionPill(_selectedNode?.region ?? 'KR'),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      Text(
+                        '${widget.user.username} 계정의 연결 기기',
+                        style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        '현재 ID로 등록된 MacBook, Windows, Linux 및 모바일 기기를 한눈에 관리합니다.',
+                        style: TextStyle(fontSize: 11.5, color: _textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _loadingMyDevices ? null : () => _loadMyDevices(manual: true),
+                  icon: const Icon(Icons.refresh_rounded, size: 14),
+                  label: Text(_loadingMyDevices ? '갱신 중...' : '새로고침', style: const TextStyle(fontSize: 12)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _textPrimary,
+                    side: const BorderSide(color: _borderSubtle),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+
+            // Platform Filter Chips matching Desktop
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: filterTabs.map((entry) {
+                  final (key, label) = entry;
+                  final count = key == 'all'
+                      ? _myDevices.length
+                      : _myDevices.where((d) {
+                          final m = formatPlatformMeta(
+                            (d['platform'] ?? '').toString(),
+                            (d['device_name'] ?? '').toString(),
+                          );
+                          return m.group == key;
+                        }).length;
+                  final active = _deviceFilter == key;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => setState(() => _deviceFilter = key),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: active ? _bgElevated : _bgSurface,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: active ? _borderStrong : _borderSubtle),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             Text(
-                              _selectedNode?.name ?? '게이트웨이 선택',
-                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                              label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                                color: active ? _textPrimary : _textSecondary,
+                              ),
                             ),
+                            const SizedBox(width: 5),
                             Text(
-                              _isConnected && _session != null
-                                  ? '할당 ${_session!.assignedIp}'
-                                  : (_selectedNode?.host ?? '—'),
+                              '$count',
                               style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
                             ),
                           ],
                         ),
                       ),
-                      Text(
-                        _selectedNode != null && _pings[_selectedNode!.id] != null
-                            ? '${_pings[_selectedNode!.id]} ms'
-                            : '—',
-                        style: _monoStyle.copyWith(fontSize: 11.5, color: _textSecondary),
-                      ),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.chevron_right_rounded, size: 18, color: _textMuted),
-                    ],
-                  ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            if (filtered.isEmpty)
+              Container(
+                padding: const EdgeInsets.all(26),
+                decoration: BoxDecoration(
+                  color: _bgSurface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: _borderSubtle),
+                ),
+                child: Text(
+                  _loadingMyDevices
+                      ? '기기 목록을 불러오는 중입니다...'
+                      : '표시할 기기가 없습니다. VPN에 연결하면 기기가 자동 등록됩니다.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: _textMuted, fontSize: 12.5),
                 ),
               ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            color: _bgSurface,
-            borderRadius: BorderRadius.circular(13),
-            border: Border.all(color: _borderSubtle),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('외부 공인 IPv4', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                  const SizedBox(height: 4),
-                  Text(_publicIp, style: _monoStyle.copyWith(fontSize: 15.5, fontWeight: FontWeight.w600)),
-                ],
-              ),
-              IconButton(
-                onPressed: _refreshIp,
-                icon: const Icon(Icons.refresh_rounded, size: 18, color: _textSecondary),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _metricBox('다운로드', '${_rxKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_rxBytes)}'),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _metricBox('업로드', '${_txKbps.toStringAsFixed(1)} KB/s', '누적 ${_fmtBytes(_txBytes)}'),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
+            ...filtered.map((d) {
+              final id = (d['id'] as num).toInt();
+              final name = (d['device_name'] ?? '').toString();
+              final meta = formatPlatformMeta((d['platform'] ?? '').toString(), name);
+              final nodeName = (d['node_name'] ?? d['node_id'] ?? '').toString();
+              final modeLabel = (d['mode'] ?? 'full') == 'full' ? 'Full-Tunnel' : 'Split';
+              final ip = (d['assigned_ip'] ?? '—').toString();
+              final online = d['online'] == true;
+              final enabled = d['enabled'] != false;
+              final isCurrent = (d['device_uid'] ?? '').toString() == widget.deviceUid;
+              final rx = (d['rx_bytes'] as num? ?? 0).toInt();
+              final tx = (d['tx_bytes'] as num? ?? 0).toInt();
+              final deleting = _busyMyDeviceId == id;
 
-  Widget _buildMyDevicesView() {
-    String platformLabel(String raw, String name) {
-      final p = raw.toLowerCase();
-      final n = name.toLowerCase();
-      if (p == 'macos' || n.contains('mac')) return 'macOS';
-      if (p == 'windows' || n.contains('desktop-') || n.contains('win')) return 'Windows';
-      if (p == 'linux' || n.contains('linux') || n.contains('ubuntu')) return 'Linux';
-      if (p == 'ios' || n.contains('iphone') || n.contains('ipad')) return 'iOS';
-      if (p == 'android') return 'Android';
-      return '기타';
-    }
-
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('${widget.user.username} 계정의 기기', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                  const Text(
-                    'MacBook, Windows, Linux 및 모바일 연결 기기',
-                    style: TextStyle(fontSize: 11.5, color: _textMuted),
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: _bgSurface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isCurrent ? _accentGreen.withValues(alpha: 0.45) : _borderSubtle,
                   ),
-                ],
-              ),
-            ),
-            TextButton.icon(
-              onPressed: _loadingMyDevices ? null : _loadMyDevices,
-              icon: const Icon(Icons.refresh_rounded, size: 15),
-              label: Text(_loadingMyDevices ? '갱신 중' : '새로고침', style: const TextStyle(fontSize: 12)),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        if (_myDevices.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: _bgSurface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: _borderSubtle),
-            ),
-            child: Text(
-              _loadingMyDevices ? '기기 목록을 불러오는 중...' : '등록된 기기가 없습니다.',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: _textMuted, fontSize: 12.5),
-            ),
-          ),
-        ..._myDevices.map((d) {
-          final id = (d['id'] as num).toInt();
-          final name = (d['device_name'] ?? '').toString();
-          final plat = platformLabel((d['platform'] ?? '').toString(), name);
-          final ip = (d['assigned_ip'] ?? '—').toString();
-          final online = d['online'] == true;
-          final enabled = d['enabled'] != false;
-          final isCurrent = (d['device_uid'] ?? '').toString() == widget.deviceUid;
-          final rx = (d['rx_bytes'] as num? ?? 0).toInt();
-          final tx = (d['tx_bytes'] as num? ?? 0).toInt();
-          return Container(
-            margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: _bgSurface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: isCurrent ? _accentGreen.withValues(alpha: 0.45) : _borderSubtle),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: _bgElevated,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: _borderSubtle),
-                  ),
-                  child: Text(plat, style: _monoStyle.copyWith(fontSize: 10.5, fontWeight: FontWeight.w600)),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+                child: Row(
+                  children: [
+                    OsBadge(label: meta.label, group: meta.group),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Flexible(
-                            child: Text(
-                              name,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                          if (isCurrent) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: _accentGreen.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(999),
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  name,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
                               ),
-                              child: const Text('현재 기기', style: TextStyle(fontSize: 10, color: Color(0xFF4ADE80))),
-                            ),
-                          ],
+                              if (isCurrent) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: _accentGreen.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: const Text('현재 기기', style: TextStyle(fontSize: 10, color: Color(0xFF4ADE80))),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '$nodeName · $modeLabel · $ip',
+                            style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              StatusDot(online: enabled && online, size: 6),
+                              const SizedBox(width: 5),
+                              Text(
+                                !enabled ? '차단됨' : (online ? '온라인' : '오프라인'),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: !enabled
+                                      ? const Color(0xFFF87171)
+                                      : (online ? const Color(0xFF4ADE80) : _textMuted),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Text(
+                                '↓ ${formatBytesText(rx)}  ↑ ${formatBytesText(tx)}',
+                                style: _monoStyle.copyWith(fontSize: 11, color: _textSecondary),
+                              ),
+                            ],
+                          ),
                         ],
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '$ip · ${!enabled ? '차단됨' : (online ? '온라인' : '오프라인')} · ↓${_fmtBytes(rx)} ↑${_fmtBytes(tx)}',
-                        style: _monoStyle.copyWith(fontSize: 11, color: _textMuted),
+                    ),
+                    OutlinedButton(
+                      onPressed: deleting
+                          ? null
+                          : () async {
+                              setState(() => _busyMyDeviceId = id);
+                              try {
+                                await widget.api.deleteMyDevice(id);
+                                await _loadMyDevices();
+                                _showSnack('$name 기기를 해제했습니다.');
+                              } catch (e) {
+                                _showSnack(e.toString());
+                              } finally {
+                                if (mounted) setState(() => _busyMyDeviceId = null);
+                              }
+                            },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFF87171),
+                        side: const BorderSide(color: _borderSubtle),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: Size.zero,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
                       ),
-                    ],
-                  ),
+                      child: Text(deleting ? '...' : '삭제', style: const TextStyle(fontSize: 11.5)),
+                    ),
+                  ],
                 ),
-                IconButton(
-                  icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Colors.redAccent),
-                  onPressed: () async {
-                    try {
-                      await widget.api.deleteMyDevice(id);
-                      await _loadMyDevices();
-                    } catch (e) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
-                      }
-                    }
-                  },
-                ),
-              ],
-            ),
-          );
-        }),
-      ],
+              );
+            }),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildServersView() {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: ListView(
+          padding: const EdgeInsets.all(20),
           children: [
-            const Text('VPN 게이트웨이', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-            TextButton.icon(
-              onPressed: _loadNodes,
-              icon: const Icon(Icons.refresh_rounded, size: 15),
-              label: const Text('지연시간 재측정', style: TextStyle(fontSize: 12)),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ..._nodes.map((n) {
-          final sel = _selectedNode?.id == n.id;
-          final ms = _pings[n.id];
-          return GestureDetector(
-            onTap: () async {
-              setState(() {
-                _selectedNode = n;
-                _navIdx = 0;
-              });
-              if (_isConnected) await _connect(n);
-            },
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: sel ? _accentGreen.withValues(alpha: 0.06) : _bgSurface,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: sel ? _accentGreen.withValues(alpha: 0.5) : _borderSubtle,
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('VPN 게이트웨이', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+                      SizedBox(height: 2),
+                      Text(
+                        '연결할 리전 노드를 선택하면 즉시 라우팅이 전환됩니다.',
+                        style: TextStyle(fontSize: 11.5, color: _textMuted),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              child: Row(
-                children: [
-                  _regionPill(n.region),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(n.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
-                        Text(n.endpoint, style: _monoStyle.copyWith(fontSize: 11, color: _textMuted)),
-                      ],
+                OutlinedButton.icon(
+                  onPressed: _pingingNodes ? null : () => _loadNodes(manual: true),
+                  icon: const Icon(Icons.refresh_rounded, size: 14),
+                  label: Text(_pingingNodes ? '측정 중...' : '지연시간 재측정', style: const TextStyle(fontSize: 12)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _textPrimary,
+                    side: const BorderSide(color: _borderSubtle),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ..._nodes.map((n) {
+              final sel = _selectedNode?.id == n.id;
+              final ms = _pings[n.id];
+              return GestureDetector(
+                onTap: () async {
+                  setState(() {
+                    _selectedNode = n;
+                    _navIdx = 0;
+                  });
+                  if (_isConnected) await _connect(n);
+                },
+                child: Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: sel ? _accentGreen.withValues(alpha: 0.06) : _bgSurface,
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(
+                      color: sel ? _accentGreen.withValues(alpha: 0.5) : _borderSubtle,
                     ),
                   ),
-                  Text(
-                    ms != null ? '$ms ms' : '—',
-                    style: _monoStyle.copyWith(fontSize: 12, color: _textSecondary),
+                  child: Row(
+                    children: [
+                      _regionPill(n.region),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(n.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                            Text(n.endpoint, style: _monoStyle.copyWith(fontSize: 11, color: _textMuted)),
+                          ],
+                        ),
+                      ),
+                      SignalBars(ms: ms),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        width: 52,
+                        child: Text(
+                          _pingingNodes ? '...' : (ms != null ? '$ms ms' : '—'),
+                          textAlign: TextAlign.right,
+                          style: _monoStyle.copyWith(fontSize: 12, color: _textSecondary),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-          );
-        }),
-      ],
+                ),
+              );
+            }),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildSettingsView() {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          decoration: BoxDecoration(
-            color: _bgSurface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: _borderSubtle),
-          ),
-          child: Column(
-            children: [
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('앱 시작 시 자동 연결', style: TextStyle(fontSize: 13.5)),
-                subtitle: const Text('실행 즉시 마지막 서버로 터널을 연결합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                value: widget.autoReconnect,
-                activeTrackColor: _accentGreen,
-                onChanged: widget.onToggleAutoReconnect,
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            // 1. Connection & Routing Options
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: _bgSurface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _borderSubtle),
               ),
-              const Divider(color: _borderSubtle, height: 1),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('전체 트래픽 우회 (Full-Tunnel)', style: TextStyle(fontSize: 13.5)),
-                subtitle: const Text('모든 웹사이트 접속 시 서버 공인 IP를 사용합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                value: widget.tunnelMode == 'full',
-                activeTrackColor: _accentGreen,
-                onChanged: (v) => widget.onChangeTunnelMode(v ? 'full' : 'split'),
-              ),
-              if (_session != null) ...[
-                const Divider(color: _borderSubtle, height: 1),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('수동 WireGuard 구성 공유', style: TextStyle(fontSize: 13.5)),
-                  subtitle: const Text('표준 .conf 파일을 내보내거나 공식 앱으로 전달합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                  trailing: OutlinedButton(
-                    onPressed: () => widget.vpnEngine.exportProfileFile(_session!),
-                    child: const Text('.conf 공유', style: TextStyle(fontSize: 12)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('연결 및 시작 동작', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 2),
+                  const Text('자동 연결 및 트래픽 라우팅 방식을 제어합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                  const SizedBox(height: 10),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('앱 시작 시 자동 연결', style: TextStyle(fontSize: 13.5)),
+                    subtitle: const Text('실행 즉시 마지막 게이트웨이로 터널을 연결합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                    value: widget.autoReconnect,
+                    activeTrackColor: _accentGreen,
+                    onChanged: widget.onToggleAutoReconnect,
                   ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          decoration: BoxDecoration(
-            color: _bgSurface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: _borderSubtle),
-          ),
-          child: Column(
-            children: [
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('개인정보처리방침', style: TextStyle(fontSize: 13.5)),
-                subtitle: const Text('데이터 수집·보관 및 무로그 정책 확인', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18, color: _textSecondary),
-                onTap: () => showPrivacyPolicyDialog(context),
+                  const Divider(color: _borderSubtle, height: 1),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('전체 트래픽 우회 (Full-Tunnel)', style: TextStyle(fontSize: 13.5)),
+                    subtitle: const Text('모든 외부 웹사이트 접속 시 서버 공인 IP를 사용합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                    value: widget.tunnelMode == 'full',
+                    activeTrackColor: _accentGreen,
+                    onChanged: (v) async {
+                      final nextMode = v ? 'full' : 'split';
+                      await widget.onChangeTunnelMode(nextMode);
+                      if (_isConnected) {
+                        _showSnack('라우팅 모드가 변경되었습니다. 새 설정으로 재연결합니다...');
+                        await _connect();
+                      }
+                    },
+                  ),
+                  if (_session != null) ...[
+                    const Divider(color: _borderSubtle, height: 1),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('수동 WireGuard 구성 공유', style: TextStyle(fontSize: 13.5)),
+                      subtitle: const Text('표준 .conf 파일을 내보내거나 공식 앱으로 전달합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                      trailing: OutlinedButton(
+                        onPressed: () => widget.vpnEngine.exportProfileFile(_session!),
+                        child: const Text('.conf 공유', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              const Divider(color: _borderSubtle, height: 1),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('계정 영구 삭제', style: TextStyle(fontSize: 13.5, color: Color(0xFFF87171))),
-                subtitle: const Text('계정, 등록된 기기 및 WireGuard 키를 모두 영구 삭제합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
-                trailing: const Icon(Icons.delete_forever_rounded, size: 18, color: Color(0xFFF87171)),
-                onTap: _showDeleteAccountDialog,
+            ),
+            const SizedBox(height: 14),
+
+            // 2. Control Gateway URL Editor (matching Desktop!)
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: _bgSurface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _borderSubtle),
               ),
-            ],
-          ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('컨트롤 게이트웨이 주소', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 3),
+                  const Text(
+                    '로그아웃 없이 컨트롤 서버 주소(외부 터널 URL 또는 내부 IP)를 확인하고 변경할 수 있습니다.',
+                    style: TextStyle(fontSize: 11.5, color: _textMuted),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _gatewayUrlCtrl,
+                          style: _monoStyle.copyWith(fontSize: 12.5),
+                          decoration: InputDecoration(
+                            hintText: 'https://xxxx.trycloudflare.com',
+                            isDense: true,
+                            filled: true,
+                            fillColor: _bgCanvas,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: _borderSubtle),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: _borderStrong),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        onPressed: _savingUrl
+                            ? null
+                            : () async {
+                                setState(() => _savingUrl = true);
+                                try {
+                                  final normalized = ApiService.normalizeBaseUrl(_gatewayUrlCtrl.text);
+                                  _gatewayUrlCtrl.text = normalized;
+                                  if (_isConnected) {
+                                    await _disconnect();
+                                  }
+                                  await widget.onChangeApiUrl(normalized);
+                                  final sw = Stopwatch()..start();
+                                  try {
+                                    await ApiService(baseUrl: normalized).checkHealth();
+                                    sw.stop();
+                                    _showSnack('게이트웨이 확인 및 저장 완료 (${max(1, sw.elapsedMilliseconds)} ms)');
+                                  } catch (_) {
+                                    _showSnack('주소는 저장되었으나 현재 해당 주소에 응답이 없습니다.');
+                                  }
+                                } finally {
+                                  if (mounted) setState(() => _savingUrl = false);
+                                }
+                              },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _textPrimary,
+                          side: const BorderSide(color: _borderStrong),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        child: Text(_savingUrl ? '확인 중...' : '주소 저장', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // 3. Password Change Card (matching Desktop!)
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: _bgSurface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _borderSubtle),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('계정 비밀번호 변경', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 3),
+                  const Text(
+                    '10자 이상(영문+숫자 포함)으로 설정하세요. 변경 시 다른 기기의 로그인 세션이 해제됩니다.',
+                    style: TextStyle(fontSize: 11.5, color: _textMuted),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _curPwCtrl,
+                    obscureText: true,
+                    style: const TextStyle(fontSize: 13),
+                    decoration: InputDecoration(
+                      hintText: '현재 비밀번호',
+                      isDense: true,
+                      filled: true,
+                      fillColor: _bgCanvas,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: const BorderSide(color: _borderSubtle),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: const BorderSide(color: _borderStrong),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _newPwCtrl,
+                          obscureText: true,
+                          style: const TextStyle(fontSize: 13),
+                          decoration: InputDecoration(
+                            hintText: '새 비밀번호 (10자 이상, 영문+숫자)',
+                            isDense: true,
+                            filled: true,
+                            fillColor: _bgCanvas,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: _borderSubtle),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: _borderStrong),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        onPressed: _savingPw
+                            ? null
+                            : () async {
+                                final cur = _curPwCtrl.text;
+                                final next = _newPwCtrl.text;
+                                if (next.length < 10 ||
+                                    !RegExp(r'[A-Za-z]').hasMatch(next) ||
+                                    !RegExp(r'\d').hasMatch(next)) {
+                                  _showSnack('새 비밀번호는 10자 이상이며 영문과 숫자를 모두 포함해야 합니다.');
+                                  return;
+                                }
+                                setState(() => _savingPw = true);
+                                try {
+                                  final newTk = await widget.api.changePassword(
+                                    currentPassword: cur,
+                                    newPassword: next,
+                                  );
+                                  if (newTk != null && newTk.isNotEmpty) {
+                                    await widget.onTokenUpdated(newTk);
+                                  }
+                                  _curPwCtrl.clear();
+                                  _newPwCtrl.clear();
+                                  _showSnack('비밀번호가 변경되었습니다. 다른 기기의 로그인 세션은 해제되었습니다.');
+                                } catch (e) {
+                                  _showSnack(e.toString());
+                                } finally {
+                                  if (mounted) setState(() => _savingPw = false);
+                                }
+                              },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _textPrimary,
+                          side: const BorderSide(color: _borderStrong),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        child: Text(_savingPw ? '저장 중...' : '변경 저장', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // 4. Privacy & Account Deletion (Store Compliance)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                color: _bgSurface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _borderSubtle),
+              ),
+              child: Column(
+                children: [
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('개인정보처리방침', style: TextStyle(fontSize: 13.5)),
+                    subtitle: const Text('데이터 수집·보관 및 무로그 정책 확인', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                    trailing: const Icon(Icons.chevron_right_rounded, size: 18, color: _textSecondary),
+                    onTap: () => showPrivacyPolicyDialog(context),
+                  ),
+                  const Divider(color: _borderSubtle, height: 1),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('계정 영구 삭제', style: TextStyle(fontSize: 13.5, color: Color(0xFFF87171))),
+                    subtitle: const Text('계정, 등록된 기기 및 WireGuard 키를 모두 영구 삭제합니다.', style: TextStyle(fontSize: 11.5, color: _textMuted)),
+                    trailing: const Icon(Icons.delete_forever_rounded, size: 18, color: Color(0xFFF87171)),
+                    onTap: _showDeleteAccountDialog,
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 
@@ -2051,166 +2638,6 @@ class _MainWorkspaceState extends State<MainWorkspace> {
       ),
     );
   }
-
-  Widget _metricBox(String label, String val, String sub) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: _bgSurface,
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _borderSubtle),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: const TextStyle(fontSize: 11.5, color: _textMuted)),
-          const SizedBox(height: 6),
-          Text(val, style: _monoStyle.copyWith(fontSize: 15, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 3),
-          Text(sub, style: _monoStyle.copyWith(fontSize: 11, color: _textMuted)),
-        ],
-      ),
-    );
-  }
-}
-
-class AdminTabView extends StatefulWidget {
-  final ApiService api;
-  const AdminTabView({super.key, required this.api});
-
-  @override
-  State<AdminTabView> createState() => _AdminTabViewState();
-}
-
-class _AdminTabViewState extends State<AdminTabView> {
-  bool _loading = true;
-  List<dynamic> _invites = [];
-  List<dynamic> _devices = [];
-
-  @override
-  void initState() {
-    super.initState();
-    _refresh();
-  }
-
-  Future<void> _refresh() async {
-    setState(() => _loading = true);
-    try {
-      final ov = await widget.api.getAdminOverview();
-      if (mounted) {
-        setState(() {
-          _invites = ov['invites'] as List<dynamic>? ?? [];
-          _devices = ov['devices'] as List<dynamic>? ?? [];
-        });
-      }
-    } catch (_) {}
-    if (mounted) setState(() => _loading = false);
-  }
-
-  Future<void> _issueInvite() async {
-    final res = await widget.api.createInvite(memo: '모바일 발급', maxUses: 1);
-    final code = res['code'] as String;
-    await Clipboard.setData(ClipboardData(text: code));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('초대코드 복사됨: $code')),
-      );
-    }
-    await _refresh();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_loading) {
-      return const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)));
-    }
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('초대코드 발행', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-              OutlinedButton(
-                onPressed: _issueInvite,
-                child: const Text('+ 코드 생성', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          ..._invites.take(5).map((raw) {
-            final inv = raw as Map<String, dynamic>;
-            final code = inv['code'] as String;
-            return Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: _bgSurface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: _borderSubtle),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(code, style: _monoStyle.copyWith(fontWeight: FontWeight.w600)),
-                  IconButton(
-                    icon: const Icon(Icons.copy_rounded, size: 16, color: _textSecondary),
-                    onPressed: () => Clipboard.setData(ClipboardData(text: code)),
-                  ),
-                ],
-              ),
-            );
-          }),
-          const SizedBox(height: 20),
-          const Text('클라이언트 세션 관리', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 8),
-          ..._devices.map((raw) {
-            final d = raw as Map<String, dynamic>;
-            final id = (d['id'] as num).toInt();
-            final enabled = d['enabled'] as bool? ?? true;
-            return Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(13),
-              decoration: BoxDecoration(
-                color: _bgSurface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: _borderSubtle),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('${d['username']} · ${d['device_name']}', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-                        Text('${d['assigned_ip']}', style: _monoStyle.copyWith(fontSize: 11.5, color: _textMuted)),
-                      ],
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () async {
-                      await widget.api.toggleDevice(id);
-                      await _refresh();
-                    },
-                    child: Text(enabled ? '일시차단' : '해제', style: const TextStyle(fontSize: 12)),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Colors.redAccent),
-                    onPressed: () async {
-                      await widget.api.deleteDevice(id);
-                      await _refresh();
-                    },
-                  ),
-                ],
-              ),
-            );
-          }),
-        ],
-      ),
-    );
-  }
 }
 
 class _ElectricPowerButton extends StatefulWidget {
@@ -2260,8 +2687,8 @@ class _ElectricPowerButtonState extends State<_ElectricPowerButton>
       onTap: widget.onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 260),
-        width: 176,
-        height: 176,
+        width: 196,
+        height: 196,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           gradient: const RadialGradient(

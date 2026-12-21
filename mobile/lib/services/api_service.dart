@@ -43,7 +43,7 @@ class ApiService {
     return headers;
   }
 
-  String _extractError(http.Response res) {
+  String _extractError(http.Response res, {String? path}) {
     try {
       final decoded = jsonDecode(utf8.decode(res.bodyBytes));
       if (decoded is Map && decoded['detail'] != null) {
@@ -81,7 +81,8 @@ class ApiService {
         return detail.toString();
       }
     } catch (_) {}
-    return '서버 요청 실패 (HTTP ${res.statusCode})';
+    final suffix = (path != null && path.isNotEmpty) ? ' · $path' : '';
+    return '서버 요청 실패 (HTTP ${res.statusCode}$suffix)';
   }
 
   Future<Map<String, dynamic>> checkHealth() async {
@@ -247,7 +248,7 @@ class ApiService {
         )
         .timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) {
-      throw ApiException(_extractError(res));
+      throw ApiException(_extractError(res, path: '/api/v1/connect'), statusCode: res.statusCode);
     }
     return ConnectSession.fromJson(
       jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>,
@@ -421,7 +422,33 @@ class ApiService {
         )
         .timeout(const Duration(seconds: 8));
     if (res.statusCode != 200) {
-      throw ApiException(_extractError(res));
+      throw ApiException(_extractError(res, path: '/api/v1/admin/nodes'), statusCode: res.statusCode);
     }
+  }
+
+  Future<void> updateUserRole(int userId, String role) async {
+    final res = await http
+        .post(
+          Uri.parse('$_cleanBase/api/v1/admin/users/$userId/role'),
+          headers: _headers(auth: true),
+          body: jsonEncode({'role': role}),
+        )
+        .timeout(const Duration(seconds: 8));
+    if (res.statusCode != 200) {
+      throw ApiException(_extractError(res, path: '/api/v1/admin/users/$userId/role'), statusCode: res.statusCode);
+    }
+  }
+
+  Future<Map<String, dynamic>> restartOnboardingTunnel() async {
+    final res = await http
+        .post(
+          Uri.parse('$_cleanBase/api/v1/admin/tunnel/restart'),
+          headers: _headers(auth: true),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) {
+      throw ApiException(_extractError(res, path: '/api/v1/admin/tunnel/restart'), statusCode: res.statusCode);
+    }
+    return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
   }
 }

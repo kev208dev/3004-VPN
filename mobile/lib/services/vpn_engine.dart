@@ -70,11 +70,21 @@ class MobileVpnEngine {
 
   Future<void> startTunnel(ConnectSession session) async {
     await ensureInitialized();
-    await WireGuardFlutter.instance.startVpn(
-      serverAddress: session.endpoint,
-      wgQuickConfig: normalizeWireGuardConfig(session.config),
-      providerBundleIdentifier: _iosProviderBundle,
-    );
+    try {
+      await WireGuardFlutter.instance.startVpn(
+        serverAddress: session.endpoint,
+        wgQuickConfig: normalizeWireGuardConfig(session.config),
+        providerBundleIdentifier: _iosProviderBundle,
+      );
+    } catch (e) {
+      final msg = e.toString().toLowerCase();
+      if (msg.contains('permission')) {
+        // Force re-check on next tap so wireguard_flutter calls VpnService.prepare() again
+        _initialized = false;
+        throw Exception('VPN 권한을 허용한 뒤 전원 버튼을 한 번 더 눌러 연결해 주세요.');
+      }
+      rethrow;
+    }
   }
 
   Future<void> stopTunnel() async {

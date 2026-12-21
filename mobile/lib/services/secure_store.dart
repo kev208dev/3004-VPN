@@ -69,17 +69,21 @@ class SecureStore {
     } catch (_) {}
   }
 
+  static final RegExp _wgKeyRe = RegExp(r'^[A-Za-z0-9+/]{43}=$');
+
+  static bool isValidWireGuardKey(String? value) {
+    if (value == null) return false;
+    return _wgKeyRe.hasMatch(value.trim());
+  }
+
   /// Returns a persistent on-device WireGuard X25519 keypair (base64-encoded 32-byte keys)
   /// so private keys never leave the device.
   static Future<({String privateKey, String publicKey})> getOrCreateWireGuardKeypair() async {
     try {
       final existingPriv = await _storage.read(key: _kWgPrivKey);
       final existingPub = await _storage.read(key: _kWgPubKey);
-      if (existingPriv != null &&
-          existingPriv.length == 44 &&
-          existingPub != null &&
-          existingPub.length == 44) {
-        return (privateKey: existingPriv, publicKey: existingPub);
+      if (isValidWireGuardKey(existingPriv) && isValidWireGuardKey(existingPub)) {
+        return (privateKey: existingPriv!.trim(), publicKey: existingPub!.trim());
       }
     } catch (_) {}
 
