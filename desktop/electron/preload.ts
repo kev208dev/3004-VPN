@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('vpnDesktop', {
   platform: process.platform,
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (patch: Record<string, unknown>) => ipcRenderer.invoke('settings:update', patch),
+  isInternalGatewayReady: (): Promise<boolean> => ipcRenderer.invoke('vpn:internal-gateway-ready'),
   getVpnState: () => ipcRenderer.invoke('vpn:get-state'),
   minimizeWindow: () => ipcRenderer.invoke('win:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.invoke('win:toggle-maximize'),

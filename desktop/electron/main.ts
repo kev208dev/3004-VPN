@@ -17,6 +17,14 @@ import * as crypto from 'crypto';
 import { execFile, spawn, ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import { autoUpdater } from 'electron-updater';
+import { isInternalGatewayTunneled } from './internalGateway';
+import {
+  buildMacHelperScript,
+  MAC_BUNDLED_WG_INSTALL_DIR,
+  MAC_HELPER_PATH,
+  MAC_HELPER_VERSION,
+} from './macHelper';
+import { rebuildSafeWireGuardConfig } from './wgConfig';
 
 const execFileAsync = promisify(execFile);
 
@@ -687,9 +695,6 @@ function broadcastState(): void {
   }
 }
 
-const MAC_HELPER_PATH = '/usr/local/libexec/vpn3004-helper';
-const MAC_BUNDLED_WG_INSTALL_DIR = '/usr/local/libexec/vpn3004-wg';
-const MAC_HELPER_VERSION = 'v8';
 const MAC_WARP_CLI = '/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli';
 const WIN_WARP_CLI = path.join(
   process.env['ProgramFiles'] || 'C:\\Program Files',
@@ -899,233 +904,15 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     throw new Error('유효하지 않은 macOS 사용자 계정명입니다.');
   }
 
-  const helperScript = [
-    '#!/bin/sh',
-    'set -e',
-    `export PATH="${MAC_BUNDLED_WG_INSTALL_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`,
-    'CONF="/usr/local/etc/wireguard/wg3004.conf"',
-    'ORIG_CONF="/usr/local/etc/wireguard/wg3004.orig.conf"',
-    'DNS_BAK="/usr/local/etc/wireguard/wifi-dns.bak"',
-    'LOCKDIR="/var/run/vpn3004.lock"',
-    'mkdir -p /usr/local/etc/wireguard',
-    'chmod 700 /usr/local/etc/wireguard',
-    '',
-    'acquire_lock() {',
-    '  i=0',
-    '  while ! mkdir "$LOCKDIR" 2>/dev/null; do',
-    '    i=$((i + 1))',
-    '    if [ "$i" -gt 40 ]; then rm -rf "$LOCKDIR"; break; fi',
-    '    sleep 0.15',
-    '  done',
-    '  trap \'rm -rf "$LOCKDIR"\' EXIT INT TERM',
-    '}',
-    '',
-    'flush_dns() {',
-    '  dscacheutil -flushcache >/dev/null 2>&1 || true',
-    '  killall -HUP mDNSResponder >/dev/null 2>&1 || true',
-    '}',
-    '',
-    'backup_wifi_dns() {',
-    '  if [ -f "$DNS_BAK" ]; then return 0; fi',
-    '  cur="$(networksetup -getdnsservers Wi-Fi 2>/dev/null || true)"',
-    '  if echo "$cur" | grep -qi "aren\'t any"; then',
-    '    echo "Empty" > "$DNS_BAK"',
-    '  elif echo "$cur" | grep -qE "^(1\\.1\\.1\\.1|8\\.8\\.8\\.8|9\\.9\\.9\\.9)$"; then',
-    '    echo "Empty" > "$DNS_BAK"',
-    '  elif [ -n "$cur" ]; then',
-    '    echo "$cur" | tr "\\n" " " > "$DNS_BAK"',
-    '  else',
-    '    echo "Empty" > "$DNS_BAK"',
-    '  fi',
-    '}',
-    '',
-    'reset_wifi_dns_for_handshake() {',
-    '  target="Empty"',
-    '  if [ -f "$DNS_BAK" ]; then',
-    '    saved="$(cat "$DNS_BAK" 2>/dev/null || true)"',
-    '    if [ -n "$saved" ]; then target="$saved"; fi',
-    '  fi',
-    '  # shellcheck disable=SC2086',
-    '  networksetup -setdnsservers Wi-Fi $target >/dev/null 2>&1 || true',
-    '  networksetup -setsearchdomains Wi-Fi Empty >/dev/null 2>&1 || true',
-    '  flush_dns',
-    '  sleep 0.35',
-    '}',
-    '',
-    'restore_wifi_dns() {',
-    '  target="Empty"',
-    '  if [ -f "$DNS_BAK" ]; then',
-    '    saved="$(cat "$DNS_BAK" 2>/dev/null || true)"',
-    '    if [ -n "$saved" ]; then target="$saved"; fi',
-    '    rm -f "$DNS_BAK"',
-    '  fi',
-    '  # shellcheck disable=SC2086',
-    '  networksetup -setdnsservers Wi-Fi $target >/dev/null 2>&1 || true',
-    '  networksetup -setsearchdomains Wi-Fi Empty >/dev/null 2>&1 || true',
-    '}',
-    '',
-    'cleanup_stale_routes() {',
-    '  if [ -f "$CONF" ]; then',
-    '    ep_host="$(awk -F= \'/^Endpoint/{gsub(/[[:space:]]/, "", $2); split($2, a, ":"); print a[1]}\' "$CONF" 2>/dev/null || true)"',
-    '    if [ -n "$ep_host" ]; then',
-    '      case "$ep_host" in',
-    '        *[!0-9.]*)',
-    '          ep_ip="$(dscacheutil -q host -a name "$ep_host" 2>/dev/null | awk \'/ip_address:/{print $2; exit}\')"',
-    '          ;;',
-    '        *)',
-    '          ep_ip="$ep_host"',
-    '          ;;',
-    '      esac',
-    '      if [ -n "$ep_ip" ]; then',
-    '        route -q -n delete -inet "$ep_ip" >/dev/null 2>&1 || true',
-    '      fi',
-    '    fi',
-    '  fi',
-    '  if [ ! -e /var/run/wireguard/wg3004.name ]; then',
-    '    route -q -n delete -inet 0.0.0.0/1 >/dev/null 2>&1 || true',
-    '    route -q -n delete -inet 128.0.0.0/1 >/dev/null 2>&1 || true',
-    '    route -q -n delete -inet6 ::/1 >/dev/null 2>&1 || true',
-    '    route -q -n delete -inet6 8000::/1 >/dev/null 2>&1 || true',
-    '  fi',
-    '}',
-    '',
-    'prepare_and_up() {',
-    '  src_file="$1"',
-    '  WANT_DNS="$(awk -F= \'/^[[:space:]]*DNS[[:space:]]*=/{gsub(/[,[:space:]]+/, " ", $2); gsub(/^ | $/, "", $2); print $2; exit}\' "$src_file" 2>/dev/null || true)"',
-    '  if [ -z "$WANT_DNS" ] && grep -q \'0\\.0\\.0\\.0/0\' "$src_file" 2>/dev/null; then',
-    '    WANT_DNS="1.1.1.1 8.8.8.8"',
-    '  fi',
-    '  EP_RAW="$(awk -F= \'/^[[:space:]]*Endpoint[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2; exit}\' "$src_file" 2>/dev/null || true)"',
-    '  EP_HOST="${EP_RAW%:*}"',
-    '  EP_PORT="${EP_RAW##*:}"',
-    '  EP_IP=""',
-    '  if [ -n "$EP_HOST" ]; then',
-    '    case "$EP_HOST" in',
-    '      *[!0-9.]*)',
-    '        EP_IP="$(dscacheutil -q host -a name "$EP_HOST" 2>/dev/null | awk \'/ip_address:/{print $2; exit}\')"',
-    '        ;;',
-    '      *)',
-    '        EP_IP="$EP_HOST"',
-    '        ;;',
-    '    esac',
-    '  fi',
-    '  TMP_BUILD="/usr/local/etc/wireguard/wg3004.build"',
-    '  # Strip DNS from wg-quick conf so wg-quick monitor_daemon never thrashes mDNSResponder on ARP/route events!',
-    '  grep -vi \'^[[:space:]]*DNS[[:space:]]*=\' "$src_file" > "$TMP_BUILD"',
-    '  if ! grep -qi \'^[[:space:]]*MTU[[:space:]]*=\' "$TMP_BUILD"; then',
-    '    awk \'{print} /^\\[Interface\\]/{print "MTU = 1380"}\' "$TMP_BUILD" > "${TMP_BUILD}.mtu" && mv "${TMP_BUILD}.mtu" "$TMP_BUILD"',
-    '  fi',
-    '  if [ -n "$EP_IP" ] && [ -n "$EP_PORT" ]; then',
-    '    sed -i \'\' "s|^Endpoint.*|Endpoint = ${EP_IP}:${EP_PORT}|" "$TMP_BUILD" 2>/dev/null || true',
-    '  fi',
-    '  mv "$TMP_BUILD" "$CONF"',
-    '  chmod 600 "$CONF"',
-    '  if ! wg-quick up "$CONF"; then',
-    '    cleanup_stale_routes',
-    '    restore_wifi_dns',
-    '    flush_dns',
-    '    exit 1',
-    '  fi',
-    '  if [ -n "$WANT_DNS" ]; then',
-    '    # shellcheck disable=SC2086',
-    '    networksetup -setdnsservers Wi-Fi $WANT_DNS >/dev/null 2>&1 || true',
-    '  fi',
-    '  flush_dns',
-    '}',
-    '',
-    'case "$1" in',
-    '  version)',
-    `    echo "${MAC_HELPER_VERSION}"`,
-    '    exit 0',
-    '    ;;',
-    '  check)',
-    '    exit 0',
-    '    ;;',
-    '  up)',
-    '    acquire_lock',
-    '    backup_wifi_dns',
-    '    if [ -f "$CONF" ]; then',
-    '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
-    '      sleep 0.4',
-    '    fi',
-    '    cleanup_stale_routes',
-    '    reset_wifi_dns_for_handshake',
-    '    RAW_TMP="/usr/local/etc/wireguard/wg3004.raw"',
-    '    cat > "$RAW_TMP"',
-    '    chmod 600 "$RAW_TMP"',
-    '    cp "$RAW_TMP" "$ORIG_CONF"',
-    '    chmod 600 "$ORIG_CONF"',
-    '    prepare_and_up "$RAW_TMP"',
-    '    rm -f "$RAW_TMP"',
-    '    ;;',
-    '  up-cached)',
-    '    acquire_lock',
-    '    SRC_CONF="$ORIG_CONF"',
-    '    if [ ! -f "$SRC_CONF" ]; then SRC_CONF="$CONF"; fi',
-    '    if [ ! -f "$SRC_CONF" ]; then exit 3; fi',
-    '    CACHED_TMP="/usr/local/etc/wireguard/wg3004.cached.tmp"',
-    '    cp "$SRC_CONF" "$CACHED_TMP"',
-    '    chmod 600 "$CACHED_TMP"',
-    '    FALLBACK_KEY="$(cat 2>/dev/null | tr -d \'\\r\\n\' || true)"',
-    '    CUR_PRIV="$(awk \'tolower($0) ~ /^[[:space:]]*privatekey[[:space:]]*=/{sub(/^[[:space:]]*[^=]+=[[:space:]]*/, ""); gsub(/[[:space:]]+$/, ""); print; exit}\' "$CACHED_TMP" 2>/dev/null || true)"',
-    '    if ! printf \'%s\\n\' "$CUR_PRIV" | grep -qE \'^[A-Za-z0-9+/]{43}=$\'; then',
-    '      if printf \'%s\\n\' "$FALLBACK_KEY" | grep -qE \'^[A-Za-z0-9+/]{43}=$\'; then',
-    '        awk -v key="$FALLBACK_KEY" \'BEGIN{done=0} tolower($0) ~ /^[[:space:]]*privatekey[[:space:]]*=/ && !done {print "PrivateKey = " key; done=1; next} {print}\' "$CACHED_TMP" > "${CACHED_TMP}.fix" && mv "${CACHED_TMP}.fix" "$CACHED_TMP"',
-    '        chmod 600 "$CACHED_TMP"',
-    '        cp "$CACHED_TMP" "$ORIG_CONF"',
-    '        chmod 600 "$ORIG_CONF"',
-    '      else',
-    '        rm -f "$CACHED_TMP"',
-    '        echo "Cached WireGuard PrivateKey is invalid or encrypted" >&2',
-    '        exit 4',
-    '      fi',
-    '    fi',
-    '    backup_wifi_dns',
-    '    if [ -f "$CONF" ]; then',
-    '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
-    '      sleep 0.4',
-    '    fi',
-    '    cleanup_stale_routes',
-    '    reset_wifi_dns_for_handshake',
-    '    prepare_and_up "$CACHED_TMP"',
-    '    rm -f "$CACHED_TMP"',
-    '    awk -F= \'/^[[:space:]]*Address[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, "/"); print a[1]; exit}\' "$CONF"',
-    '    ;;',
-    '  down)',
-    '    acquire_lock',
-    '    if [ -f "$CONF" ]; then',
-    '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
-    '      sleep 0.5',
-    '    fi',
-    '    cleanup_stale_routes',
-    '    restore_wifi_dns',
-    '    flush_dns',
-    '    ;;',
-    '  repair)',
-    '    acquire_lock',
-    '    if [ -f "$CONF" ]; then',
-    '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
-    '      sleep 0.5',
-    '    fi',
-    '    rm -f "$DNS_BAK"',
-    '    cleanup_stale_routes',
-    '    networksetup -setdnsservers Wi-Fi Empty >/dev/null 2>&1 || true',
-    '    networksetup -setsearchdomains Wi-Fi Empty >/dev/null 2>&1 || true',
-    '    flush_dns',
-    '    ;;',
-    '  *)',
-    '    exit 2',
-    '    ;;',
-    'esac',
-    '',
-  ].join('\n');
-
-  const b64Helper = Buffer.from(helperScript, 'utf-8').toString('base64');
+  const b64Helper = Buffer.from(buildMacHelperScript(), 'utf-8').toString('base64');
   const sudoRule = `${currentUser} ALL=(root) NOPASSWD: ${MAC_HELPER_PATH}\n`;
   const b64Sudo = Buffer.from(sudoRule, 'utf-8').toString('base64');
 
   const bundledWgDir = getBundledMacWireGuardDir();
   const hasBundledWg = fs.existsSync(path.join(bundledWgDir, 'wg-quick'));
+  if (!hasBundledWg && !fs.existsSync(path.join(MAC_BUNDLED_WG_INSTALL_DIR, 'wg-quick'))) {
+    throw new Error('앱에 포함된 WireGuard 실행 파일을 찾을 수 없습니다. 최신 버전을 다시 설치해 주세요.');
+  }
   const escapedBundledDir = bundledWgDir.replace(/'/g, "'\\''");
   const installBundledCmds = hasBundledWg
     ? [
@@ -1138,6 +925,8 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
 
   const installCmd = [
     'mkdir -p /usr/local/libexec /etc/sudoers.d',
+    '/usr/sbin/chown root:wheel /usr/local/libexec',
+    '/bin/chmod 755 /usr/local/libexec',
     ...installBundledCmds,
     `echo "${b64Helper}" | /usr/bin/base64 -D > "${MAC_HELPER_PATH}"`,
     `/usr/sbin/chown root:wheel "${MAC_HELPER_PATH}"`,
@@ -1170,6 +959,8 @@ function invokeMacHelper(action: 'up' | 'up-cached' | 'down' | 'repair', configT
       if (code === 0) resolve(stdout.trim());
       else reject(new Error(stderr.trim() || `WireGuard 헬퍼 실행 실패 (code ${code})`));
     });
+    // The helper may exit before reading everything; its exit code already reports the failure
+    proc.stdin.on('error', () => undefined);
     if (configText) {
       proc.stdin.write(configText, 'utf-8');
     }
@@ -1187,9 +978,6 @@ function findMacBinary(name: string): string | null {
   const candidates = [
     path.join(getBundledMacWireGuardDir(), name),
     `${MAC_BUNDLED_WG_INSTALL_DIR}/${name}`,
-    `/opt/homebrew/bin/${name}`,
-    `/usr/local/bin/${name}`,
-    `/usr/bin/${name}`,
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -1389,13 +1177,13 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
   state.toolMissing = false;
   broadcastState();
 
-  const tunnelDir = path.join(app.getPath('userData'), 'tunnels');
-  fs.mkdirSync(tunnelDir, { recursive: true });
-
-  const { config: sanitizedConfig } = sanitizeWireGuardConfig(configText);
-  const normalizedConfig = normalizeWireGuardConfig(sanitizedConfig);
-
   try {
+    const tunnelDir = path.join(app.getPath('userData'), 'tunnels');
+    fs.mkdirSync(tunnelDir, { recursive: true });
+
+    const { config: sanitizedConfig } = sanitizeWireGuardConfig(configText);
+    const normalizedConfig = rebuildSafeWireGuardConfig(normalizeWireGuardConfig(sanitizedConfig));
+
     if (process.platform === 'win32') {
       await disconnectConflictingMacWarp();
       const confPath = path.join(tunnelDir, '3004VPN.conf');
@@ -1408,7 +1196,7 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
       if (!wgQuick) {
         state.toolMissing = true;
         throw new Error(
-          'macOS WireGuard CLI(wireguard-tools)가 아직 설치되지 않았습니다. 터미널에서 brew install wireguard-tools 를 설치해 주세요.'
+          '앱에 포함된 WireGuard 실행 파일을 찾을 수 없습니다. 최신 버전을 다시 설치해 주세요.'
         );
       }
       const localCachePath = path.join(tunnelDir, 'wg3004.conf');
@@ -1733,6 +1521,9 @@ app.whenReady().then(async () => {
     return next;
   });
 
+  ipcMain.handle('vpn:internal-gateway-ready', () =>
+    isInternalGatewayTunneled(state, os.networkInterfaces())
+  );
   ipcMain.handle('vpn:get-state', () => ({ ...state, platform: process.platform }));
 
   ipcMain.handle('win:minimize', () => mainWindow?.minimize());
@@ -1770,7 +1561,7 @@ app.whenReady().then(async () => {
         state.toolMissing = true;
         broadcastState();
         throw new Error(
-          'macOS WireGuard CLI(wireguard-tools)가 아직 설치되지 않았습니다. 터미널에서 brew install wireguard-tools 를 설치해 주세요.'
+          '앱에 포함된 WireGuard 실행 파일을 찾을 수 없습니다. 최신 버전을 다시 설치해 주세요.'
         );
       }
       tunnelOpInFlight = true;
@@ -1795,9 +1586,9 @@ app.whenReady().then(async () => {
             // ignore unreadable userCache
           }
         }
-        // Priority 1: /usr/local/etc/wireguard/wg3004.orig.conf or wg3004.conf (holds the newest registered keypair!)
+        // Priority 1: the helper's own root-owned copy (holds the newest registered keypair!)
         try {
-          const ipOut = await invokeMacHelper('up-cached', fallbackKey);
+          const ipOut = await invokeMacHelper('up-cached');
           if (fs.existsSync(userCache)) {
             try {
               const rawUserCache = fs.readFileSync(userCache, 'utf-8');
@@ -1824,11 +1615,11 @@ app.whenReady().then(async () => {
           broadcastState();
           return { ...state };
         } catch (helperErr) {
-          // Priority 2: fallback to userData tunnels/wg3004.conf if /usr/local/etc/wireguard/wg3004.conf was absent
+          // Priority 2: fallback to userData tunnels/wg3004.conf if the helper has no usable copy
           if (fs.existsSync(userCache)) {
             const rawText = fs.readFileSync(userCache, 'utf-8');
             const repaired = sanitizeWireGuardConfig(rawText, { fallbackPrivateKey: fallbackKey });
-            const text = normalizeWireGuardConfig(repaired.config);
+            const text = rebuildSafeWireGuardConfig(normalizeWireGuardConfig(repaired.config));
             if (repaired.changed) {
               fs.writeFileSync(userCache, text, { encoding: 'utf-8', mode: 0o600 });
             }
@@ -1872,7 +1663,7 @@ app.whenReady().then(async () => {
     });
     if (res.canceled || !res.filePath) return false;
     const { config: safeConf } = sanitizeWireGuardConfig(payload.content);
-    fs.writeFileSync(res.filePath, safeConf, { encoding: 'ascii', mode: 0o600 });
+    fs.writeFileSync(res.filePath, rebuildSafeWireGuardConfig(safeConf), { encoding: 'ascii', mode: 0o600 });
     shell.showItemInFolder(res.filePath);
     return true;
   });

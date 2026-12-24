@@ -2652,7 +2652,7 @@ export const App: React.FC = () => {
               <label className="field-label">에이전트 API URL</label>
               <input
                 className="input mono"
-                placeholder="http://152.xx.xx.xx:8000"
+                placeholder="https://152.xx.xx.xx:8000#sha256=..."
                 value={newNodeForm.agent_url}
                 onChange={(e) => setNewNodeForm({ ...newNodeForm, agent_url: e.target.value })}
               />

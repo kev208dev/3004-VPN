@@ -104,8 +104,10 @@ sudo ./scripts/deploy-backend.sh --with-tunnel
 
 ```bash
 git clone https://github.com/kev208dev/3004-VPN.git && cd 3004-VPN
-sudo ./scripts/deploy-oracle-node.sh --node-id us-west-1 --region US --name "미국 · 서부" --subnet 10.79.0.0/24
+sudo ./scripts/deploy-oracle-node.sh --node-id us-west-1 --region US --name "미국 · 서부" --subnet 10.79.0.0/24 --control-ip <본사 공인 IP>
 ```
+
+원격 노드에는 로그인 기능이 없는 에이전트(`app.agent`)만 설치되며, 본사와는 HTTPS로만 통신합니다. 설치가 끝나면 출력되는 에이전트 API URL을 `#sha256=...` 인증서 지문까지 그대로 관리 콘솔에 등록하세요.
 
 ---
 

@@ -31,6 +31,18 @@ export function clearInternalGatewayPreference(): void {
   preferInternalUntil = 0;
 }
 
+/**
+ * The internal gateway speaks plain HTTP, so tokens and passwords may go there only while our own
+ * WireGuard tunnel carries the traffic. On any other network 10.77.0.1 could be someone else's machine.
+ */
+async function isInternalGatewayReady(): Promise<boolean> {
+  try {
+    return (await window.vpnDesktop?.isInternalGatewayReady()) === true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchOnce(
   url: string,
   options: RequestInit,
@@ -82,36 +94,54 @@ async function requestJson<T>(
   let res: Response | null = null;
   let primaryErr: unknown = null;
 
-  // Fast-path: when WireGuard tunnel or LAN gateway (10.77.0.1:8000) is known active, hit it directly (~8ms)
-  if (normalizedBase !== INTERNAL_GW_URL && Date.now() < preferInternalUntil) {
-    try {
-      res = await fetchOnce(`${INTERNAL_GW_URL}${path}`, options, headers, 1600);
-      preferInternalUntil = Date.now() + 90_000;
-    } catch {
-      preferInternalUntil = 0;
-      res = null;
-    }
-  }
+  // Account requests carry passwords and are not safe to repeat, so each one goes to exactly one address.
+  const isAccountRequest = path.startsWith('/api/v1/auth/');
 
-  if (!res) {
-    try {
-      res = await fetchOnce(`${normalizedBase}${path}`, options, headers, timeoutMs);
-      if (normalizedBase !== INTERNAL_GW_URL && isDeadCloudflareResponse(res, normalizedBase)) {
-        res = null;
+  if (/^http:\/\/10\.77\.0\.1(?::|$)/i.test(normalizedBase)) {
+    if (await isInternalGatewayReady()) {
+      try {
+        res = await fetchOnce(`${normalizedBase}${path}`, options, headers, timeoutMs);
+      } catch (err) {
+        primaryErr = err;
       }
+    }
+  } else if (isAccountRequest) {
+    // Signed-in account changes may use a verified tunnel; login and signup always use the chosen address.
+    const target = token && (await isInternalGatewayReady()) ? INTERNAL_GW_URL : normalizedBase;
+    try {
+      res = await fetchOnce(`${target}${path}`, options, headers, timeoutMs);
+      if (target === normalizedBase && isDeadCloudflareResponse(res, normalizedBase)) res = null;
     } catch (err) {
       primaryErr = err;
-      res = null;
     }
-  }
+  } else {
+    // Fast-path: when our WireGuard tunnel is up, hit the internal gateway directly (~8ms)
+    if (Date.now() < preferInternalUntil && (await isInternalGatewayReady())) {
+      try {
+        res = await fetchOnce(`${INTERNAL_GW_URL}${path}`, options, headers, 1600);
+        preferInternalUntil = Date.now() + 90_000;
+      } catch {
+        preferInternalUntil = 0;
+      }
+    }
 
-  // Automatic internal WireGuard gateway failover (10.77.0.1:8000) when external tunnel URL is down!
-  if (!res && normalizedBase !== INTERNAL_GW_URL) {
-    try {
-      res = await fetchOnce(`${INTERNAL_GW_URL}${path}`, options, headers, 1400);
-      preferInternalUntil = Date.now() + 90_000;
-    } catch {
-      res = null;
+    if (!res) {
+      try {
+        res = await fetchOnce(`${normalizedBase}${path}`, options, headers, timeoutMs);
+        if (isDeadCloudflareResponse(res, normalizedBase)) res = null;
+      } catch (err) {
+        primaryErr = err;
+      }
+    }
+
+    // Failover to the internal gateway when the external tunnel URL is down
+    if (!res && (await isInternalGatewayReady())) {
+      try {
+        res = await fetchOnce(`${INTERNAL_GW_URL}${path}`, options, headers, 1400);
+        preferInternalUntil = Date.now() + 90_000;
+      } catch {
+        res = null;
+      }
     }
   }
 

@@ -144,7 +144,7 @@ class _AdminTabViewState extends State<AdminTabView> {
                   const SizedBox(height: 10),
                   _dialogInput('서브넷 / 서버 IP', subnetCtrl, hint: '10.78.0.0/24'),
                   const SizedBox(height: 10),
-                  _dialogInput('에이전트 URL', agentUrlCtrl, hint: 'http://1.2.3.4:8001'),
+                  _dialogInput('에이전트 URL', agentUrlCtrl, hint: 'https://1.2.3.4:8000#sha256=...'),
                   const SizedBox(height: 10),
                   _dialogInput('에이전트 시크릿', agentSecretCtrl, obscure: true),
                   if (errMsg != null) ...[
