@@ -312,6 +312,70 @@ function decryptSecret(stored: string | null | undefined): {
   return { value: stored, needsMigration: canEncrypt };
 }
 
+function extractWireGuardPrivateKey(configText: string): string | null {
+  const match = configText.match(/^\s*PrivateKey\s*=\s*([^\r\n]+)/im);
+  return match ? match[1].trim() : null;
+}
+
+function resolveDecryptedPrivateKey(rawKey: string | null | undefined): string | null {
+  if (!rawKey) return null;
+  const trimmed = rawKey.trim();
+  if (isValidWireGuardKey(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith(SECRET_PREFIX)) {
+    const dec = decryptSecret(trimmed);
+    if (dec.value && isValidWireGuardKey(dec.value)) {
+      return dec.value.trim();
+    }
+  }
+  return null;
+}
+
+function sanitizeWireGuardConfig(
+  configText: string,
+  options?: { fallbackPrivateKey?: string | null; allowLoadSettings?: boolean }
+): { config: string; changed: boolean } {
+  let out = configText;
+  const currentPriv = extractWireGuardPrivateKey(out);
+  const needsRepair =
+    !isValidWireGuardKey(currentPriv) ||
+    out.includes(SECRET_PREFIX) ||
+    out.includes('<CLIENT_LOCAL_PRIVATE_KEY>');
+
+  if (!needsRepair) {
+    return { config: out, changed: false };
+  }
+
+  let resolvedKey = resolveDecryptedPrivateKey(currentPriv);
+  if (!resolvedKey) {
+    resolvedKey = resolveDecryptedPrivateKey(options?.fallbackPrivateKey);
+  }
+  if (!resolvedKey && options?.allowLoadSettings !== false) {
+    resolvedKey = resolveDecryptedPrivateKey(loadSettings().clientPrivateKey);
+  }
+  if (!resolvedKey) {
+    throw new Error(
+      '로컬 WireGuard 키가 손상되었거나 복호화할 수 없습니다. 앱을 재시작 후 외부 주소로 다시 연결해 주세요.'
+    );
+  }
+
+  out = out
+    .replace(/^(\s*PrivateKey\s*=\s*)[^\r\n]+/gim, (_m, prefix: string) => `${prefix}${resolvedKey}`)
+    .replace(/<CLIENT_LOCAL_PRIVATE_KEY>/g, resolvedKey);
+
+  const finalPriv = extractWireGuardPrivateKey(out);
+  if (
+    !isValidWireGuardKey(finalPriv) ||
+    out.includes(SECRET_PREFIX) ||
+    out.includes('<CLIENT_LOCAL_PRIVATE_KEY>')
+  ) {
+    throw new Error('WireGuard 설정의 개인키 형식이 올바르지 않습니다. 외부 주소로 다시 연결해 주세요.');
+  }
+
+  return { config: out, changed: out !== configText };
+}
+
 function loadSettings(): PersistedSettings {
   const file = getSettingsPath();
   const defaultUid = `desk-${crypto.randomBytes(6).toString('hex')}`;
@@ -336,20 +400,37 @@ function loadSettings(): PersistedSettings {
       merged.clientPrivateKey = decPriv.value ?? undefined;
 
       let dirty = decToken.needsMigration || decPriv.needsMigration;
+      let keypairRegenerated = false;
       if (!isValidWireGuardKey(merged.clientPrivateKey) || !isValidWireGuardKey(merged.clientPublicKey)) {
         const kp = generateClientX25519Keypair();
         merged.clientPrivateKey = kp.clientPrivateKey;
         merged.clientPublicKey = kp.clientPublicKey;
         // Clear any stale cached configs tied to the unreadable/corrupt keypair
         merged.cachedSessions = {};
+        keypairRegenerated = true;
         dirty = true;
       }
       if (merged.cachedSessions && typeof merged.cachedSessions === 'object') {
         const cleanedSessions: Record<string, unknown> = {};
         for (const [nid, sess] of Object.entries(merged.cachedSessions)) {
           const cfg = (sess as { config?: string } | null)?.config;
-          if (typeof cfg === 'string' && cfg.includes(SECRET_PREFIX)) {
+          if (
+            typeof cfg === 'string' &&
+            (cfg.includes(SECRET_PREFIX) || cfg.includes('<CLIENT_LOCAL_PRIVATE_KEY>'))
+          ) {
             dirty = true;
+            try {
+              const repaired = sanitizeWireGuardConfig(cfg, {
+                fallbackPrivateKey: keypairRegenerated ? null : merged.clientPrivateKey,
+                allowLoadSettings: false,
+              });
+              cleanedSessions[nid] = {
+                ...(sess as Record<string, unknown>),
+                config: repaired.config,
+              };
+            } catch {
+              continue;
+            }
             continue;
           }
           cleanedSessions[nid] = sess;
@@ -608,7 +689,7 @@ function broadcastState(): void {
 
 const MAC_HELPER_PATH = '/usr/local/libexec/vpn3004-helper';
 const MAC_BUNDLED_WG_INSTALL_DIR = '/usr/local/libexec/vpn3004-wg';
-const MAC_HELPER_VERSION = 'v7';
+const MAC_HELPER_VERSION = 'v8';
 const MAC_WARP_CLI = '/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli';
 const WIN_WARP_CLI = path.join(
   process.env['ProgramFiles'] || 'C:\\Program Files',
@@ -985,6 +1066,20 @@ async function ensureMacPrivilegedHelper(): Promise<void> {
     '    CACHED_TMP="/usr/local/etc/wireguard/wg3004.cached.tmp"',
     '    cp "$SRC_CONF" "$CACHED_TMP"',
     '    chmod 600 "$CACHED_TMP"',
+    '    FALLBACK_KEY="$(cat 2>/dev/null | tr -d \'\\r\\n\' || true)"',
+    '    CUR_PRIV="$(awk \'tolower($0) ~ /^[[:space:]]*privatekey[[:space:]]*=/{sub(/^[[:space:]]*[^=]+=[[:space:]]*/, ""); gsub(/[[:space:]]+$/, ""); print; exit}\' "$CACHED_TMP" 2>/dev/null || true)"',
+    '    if ! printf \'%s\\n\' "$CUR_PRIV" | grep -qE \'^[A-Za-z0-9+/]{43}=$\'; then',
+    '      if printf \'%s\\n\' "$FALLBACK_KEY" | grep -qE \'^[A-Za-z0-9+/]{43}=$\'; then',
+    '        awk -v key="$FALLBACK_KEY" \'BEGIN{done=0} tolower($0) ~ /^[[:space:]]*privatekey[[:space:]]*=/ && !done {print "PrivateKey = " key; done=1; next} {print}\' "$CACHED_TMP" > "${CACHED_TMP}.fix" && mv "${CACHED_TMP}.fix" "$CACHED_TMP"',
+    '        chmod 600 "$CACHED_TMP"',
+    '        cp "$CACHED_TMP" "$ORIG_CONF"',
+    '        chmod 600 "$ORIG_CONF"',
+    '      else',
+    '        rm -f "$CACHED_TMP"',
+    '        echo "Cached WireGuard PrivateKey is invalid or encrypted" >&2',
+    '        exit 4',
+    '      fi',
+    '    fi',
     '    backup_wifi_dns',
     '    if [ -f "$CONF" ]; then',
     '      wg-quick down "$CONF" >/dev/null 2>&1 || true',
@@ -1297,17 +1392,7 @@ async function startWireGuardTunnel(configText: string, assignedIp: string, node
   const tunnelDir = path.join(app.getPath('userData'), 'tunnels');
   fs.mkdirSync(tunnelDir, { recursive: true });
 
-  let sanitizedConfig = configText;
-  if (sanitizedConfig.includes(SECRET_PREFIX) || sanitizedConfig.includes('<CLIENT_LOCAL_PRIVATE_KEY>')) {
-    const liveSettings = loadSettings();
-    if (isValidWireGuardKey(liveSettings.clientPrivateKey)) {
-      sanitizedConfig = sanitizedConfig
-        .replace(/PrivateKey\s*=\s*enc:v1:[^\r\n]+/gi, `PrivateKey = ${liveSettings.clientPrivateKey}`)
-        .replace(/<CLIENT_LOCAL_PRIVATE_KEY>/g, liveSettings.clientPrivateKey!);
-    } else {
-      throw new Error('로컬 WireGuard 키가 손상되어 재발급이 필요합니다. 앱을 재시작 후 다시 연결해 주세요.');
-    }
-  }
+  const { config: sanitizedConfig } = sanitizeWireGuardConfig(configText);
   const normalizedConfig = normalizeWireGuardConfig(sanitizedConfig);
 
   try {
@@ -1696,9 +1781,37 @@ app.whenReady().then(async () => {
       try {
         await disconnectConflictingMacWarp();
         await ensureMacPrivilegedHelper();
+        const userCache = path.join(tunnelDir, 'wg3004.conf');
+        const liveSettings = loadSettings();
+        let fallbackKey = resolveDecryptedPrivateKey(liveSettings.clientPrivateKey) ?? undefined;
+        if (fs.existsSync(userCache)) {
+          try {
+            const rawUserCache = fs.readFileSync(userCache, 'utf-8');
+            const embeddedKey = resolveDecryptedPrivateKey(extractWireGuardPrivateKey(rawUserCache));
+            if (embeddedKey) {
+              fallbackKey = embeddedKey;
+            }
+          } catch {
+            // ignore unreadable userCache
+          }
+        }
         // Priority 1: /usr/local/etc/wireguard/wg3004.orig.conf or wg3004.conf (holds the newest registered keypair!)
         try {
-          const ipOut = await invokeMacHelper('up-cached');
+          const ipOut = await invokeMacHelper('up-cached', fallbackKey);
+          if (fs.existsSync(userCache)) {
+            try {
+              const rawUserCache = fs.readFileSync(userCache, 'utf-8');
+              if (rawUserCache.includes(SECRET_PREFIX) || rawUserCache.includes('<CLIENT_LOCAL_PRIVATE_KEY>')) {
+                const repaired = sanitizeWireGuardConfig(rawUserCache, { fallbackPrivateKey: fallbackKey });
+                fs.writeFileSync(userCache, normalizeWireGuardConfig(repaired.config), {
+                  encoding: 'utf-8',
+                  mode: 0o600,
+                });
+              }
+            } catch {
+              // non-fatal cache cleanup error
+            }
+          }
           prevRx = 0;
           prevTx = 0;
           prevSampleTs = Date.now();
@@ -1712,9 +1825,13 @@ app.whenReady().then(async () => {
           return { ...state };
         } catch (helperErr) {
           // Priority 2: fallback to userData tunnels/wg3004.conf if /usr/local/etc/wireguard/wg3004.conf was absent
-          const userCache = path.join(tunnelDir, 'wg3004.conf');
           if (fs.existsSync(userCache)) {
-            const text = normalizeWireGuardConfig(fs.readFileSync(userCache, 'utf-8'));
+            const rawText = fs.readFileSync(userCache, 'utf-8');
+            const repaired = sanitizeWireGuardConfig(rawText, { fallbackPrivateKey: fallbackKey });
+            const text = normalizeWireGuardConfig(repaired.config);
+            if (repaired.changed) {
+              fs.writeFileSync(userCache, text, { encoding: 'utf-8', mode: 0o600 });
+            }
             const m = text.match(/^\s*Address\s*=\s*([0-9.]+)/m);
             await invokeMacHelper('up', text);
             prevRx = 0;
@@ -1754,7 +1871,8 @@ app.whenReady().then(async () => {
       filters: [{ name: 'WireGuard Config', extensions: ['conf'] }],
     });
     if (res.canceled || !res.filePath) return false;
-    fs.writeFileSync(res.filePath, payload.content, { encoding: 'ascii', mode: 0o600 });
+    const { config: safeConf } = sanitizeWireGuardConfig(payload.content);
+    fs.writeFileSync(res.filePath, safeConf, { encoding: 'ascii', mode: 0o600 });
     shell.showItemInFolder(res.filePath);
     return true;
   });
