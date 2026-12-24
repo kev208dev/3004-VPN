@@ -10,14 +10,12 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="/opt/3004-vpn"
 PORT="8000"
 WITH_TUNNEL="1"
-AGENT_SECRET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) PORT="$2"; shift 2 ;;
     --with-tunnel) WITH_TUNNEL="1"; shift ;;
     --no-tunnel) WITH_TUNNEL="0"; shift ;;
-    --agent-secret) AGENT_SECRET="$2"; shift 2 ;;
     *) echo "알 수 없는 옵션: $1" >&2; exit 1 ;;
   esac
 done
@@ -47,12 +45,6 @@ fi
 ENV_FILE="${INSTALL_DIR}/backend/.env"
 touch "${ENV_FILE}"
 chmod 600 "${ENV_FILE}"
-if [[ -n "${AGENT_SECRET}" ]]; then
-  grep -v '^VPN3004_AGENT_SECRET=' "${ENV_FILE}" > "${ENV_FILE}.tmp" || true
-  echo "VPN3004_AGENT_SECRET=${AGENT_SECRET}" >> "${ENV_FILE}.tmp"
-  mv "${ENV_FILE}.tmp" "${ENV_FILE}"
-  chmod 600 "${ENV_FILE}"
-fi
 
 echo "[3/5] UFW 방화벽 내부망/VPN API 포트(${PORT}/tcp) 및 TCP MSS 클램핑 확인 중..."
 if command -v ufw >/dev/null 2>&1; then

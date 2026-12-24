@@ -1,18 +1,23 @@
-"""FastAPI Central Control Plane & Node Agent for 삼천포(3004) VPN."""
+"""FastAPI Central Control Plane for 삼천포(3004) VPN. Remote nodes run ``app.agent`` instead."""
 from __future__ import annotations
 
-import hmac
 import ipaddress
+import logging
 import os
 import re
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
+import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from .agent_client import AgentConnectionError, RemoteNodeAgentClient
 from .auth import (
     InMemoryRateLimiter,
     create_jwt,
@@ -24,8 +29,6 @@ from .auth import (
 )
 from .db import ControlPlaneDB, utc_now_iso
 from .schemas import (
-    AgentRemovePeerRequest,
-    AgentSyncPeerRequest,
     AuthResponse,
     BootstrapRequest,
     ChangePasswordRequest,
@@ -40,7 +43,9 @@ from .schemas import (
     UpdateUserRoleRequest,
     UserOut,
 )
-from .wireguard_driver import LocalWireGuardDriver, RemoteNodeAgentClient
+from .wireguard_driver import LocalWireGuardDriver
+
+logger = logging.getLogger("vpn3004")
 
 
 def _default_data_dir() -> Path:
@@ -79,7 +84,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         allow_origins=allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept", "X-Node-Secret"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
     )
 
     @app.middleware("http")
@@ -98,11 +103,26 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
     app.state.wg_driver = wg_driver
     app.state.rate_limiter = rate_limiter
 
+    trusted_proxies = {
+        p.strip()
+        for p in os.environ.get("VPN3004_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+        if p.strip()
+    }
+
     def _client_ip(request: Request) -> str:
-        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-        return request.client.host if request.client else "unknown"
+        """Client address for rate limiting. Forwarding headers count only when a trusted proxy sent them.
+
+        The tunnel on this host appends the real client as the last X-Forwarded-For entry; anything
+        before it, and cf-connecting-ip on other tunnels, can be forged by the client.
+        """
+        peer = request.client.host if request.client else "unknown"
+        if peer not in trusted_proxies:
+            return peer
+        last_hop = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+        try:
+            return str(ipaddress.ip_address(last_hop))
+        except ValueError:
+            return peer
 
     def _format_wait(seconds: int) -> str:
         if seconds >= 60:
@@ -111,7 +131,12 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         return f"{seconds}초"
 
     def _check_rate_limit(key: str, limit: int, window_sec: int, action: str) -> None:
-        wait = rate_limiter.retry_after(key, limit, window_sec)
+        _raise_if_limited(rate_limiter.retry_after(key, limit, window_sec), action)
+
+    def _count_attempt(rules: list[tuple[str, int, int]], action: str) -> None:
+        _raise_if_limited(rate_limiter.acquire(rules), action)
+
+    def _raise_if_limited(wait: int | None, action: str) -> None:
         if wait is not None:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -160,11 +185,6 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="관리자 권한이 필요합니다.")
         return user
 
-    def verify_agent_secret(x_node_secret: str | None = Header(default=None)) -> None:
-        expected = os.environ.get("VPN3004_AGENT_SECRET", "")
-        if not expected or not x_node_secret or not hmac.compare_digest(x_node_secret, expected):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="유효하지 않은 노드 시크릿입니다.")
-
     @app.get("/")
     def index() -> dict[str, str]:
         info = {"service": "삼천포(3004) VPN API", "version": "1.0.0"}
@@ -189,15 +209,12 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.get("/api/v1/my-ip")
     def my_ip(request: Request) -> dict[str, str]:
-        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
-        ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
-        return {"ip": ip}
+        return {"ip": _client_ip(request)}
 
     @app.post("/api/v1/auth/bootstrap", response_model=AuthResponse)
     def bootstrap_admin(req: BootstrapRequest, request: Request) -> AuthResponse:
         ip = _client_ip(request)
-        _check_rate_limit(f"bootstrap:{ip}", limit=5, window_sec=600, action="초기 관리자 설정")
-        rate_limiter.record(f"bootstrap:{ip}", window_sec=600)
+        _count_attempt([(f"bootstrap:{ip}", 5, 600)], action="초기 관리자 설정")
         with db.conn() as c:
             cnt = c.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
             if cnt > 0:
@@ -214,8 +231,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
     @app.post("/api/v1/auth/register", response_model=AuthResponse)
     def register(req: RegisterRequest, request: Request) -> AuthResponse:
         ip = _client_ip(request)
-        _check_rate_limit(f"register:{ip}", limit=5, window_sec=600, action="회원가입")
-        rate_limiter.record(f"register:{ip}", window_sec=600)
+        _count_attempt([(f"register:{ip}", 5, 600)], action="회원가입")
         code = req.invite_code.strip().upper()
         with db.conn() as c:
             inv = c.execute("SELECT * FROM invites WHERE code = ?", (code,)).fetchone()
@@ -238,21 +254,22 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
     @app.post("/api/v1/auth/login", response_model=AuthResponse)
     def login(req: LoginRequest, request: Request) -> AuthResponse:
         ip = _client_ip(request)
-        acct_key = f"login:{ip}:{req.username.strip().lower()}"
+        account = req.username.strip().lower()
+        pair_key = f"login:{ip}:{account}"
         ip_key = f"login-ip:{ip}"
-        _check_rate_limit(acct_key, limit=5, window_sec=300, action="로그인")
-        _check_rate_limit(ip_key, limit=20, window_sec=300, action="로그인")
+        acct_key = f"login-acct:{account}"  # catches guessing spread over many addresses
+        _count_attempt([(pair_key, 5, 300), (ip_key, 20, 300), (acct_key, 30, 900)], action="로그인")
 
         with db.conn() as c:
             row = c.execute("SELECT * FROM users WHERE username = ?", (req.username,)).fetchone()
         if not row or not verify_password(req.password, row["password_hash"]):
-            rate_limiter.record(acct_key, window_sec=300)
-            rate_limiter.record(ip_key, window_sec=300)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="아이디 또는 비밀번호가 올바르지 않습니다.")
         if not row["enabled"]:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="관리자에 의해 정지된 계정입니다.")
 
-        rate_limiter.reset(acct_key)
+        rate_limiter.reset(pair_key)
+        rate_limiter.forgive(ip_key)
+        rate_limiter.forgive(acct_key)
         token = _issue_user_token(row)
         return AuthResponse(access_token=token, user=_row_to_user(row))
 
@@ -289,6 +306,36 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             ]
         return {"user": _row_to_user(user), "devices": devices}
 
+    peer_locks: dict[str, threading.Lock] = {}
+    peer_locks_guard = threading.Lock()
+
+    @contextmanager
+    def _peer_lock(*node_ids: str) -> Iterator[None]:
+        """Keep a node's peers and their DB rows in step, so a full resync never works from a stale list."""
+        with db.conn() as c:
+            known = {r["id"] for r in c.execute("SELECT id FROM nodes")}
+        with peer_locks_guard:
+            locks = [peer_locks.setdefault(n, threading.Lock()) for n in sorted(set(node_ids) & known)]
+        for lock in locks:
+            lock.acquire()
+        try:
+            yield
+        finally:
+            for lock in reversed(locks):
+                lock.release()
+
+    def _device_node_id(device_id: int) -> str:
+        with db.conn() as c:
+            row = c.execute("SELECT node_id FROM devices WHERE id = ?", (device_id,)).fetchone()
+        return row["node_id"] if row else ""
+
+    @app.exception_handler(httpx.HTTPError)
+    @app.exception_handler(AgentConnectionError)
+    def _remote_node_failed(_: Request, exc: Exception) -> JSONResponse:
+        logger.warning("remote node agent request failed: %s", exc)
+        detail = str(exc) if isinstance(exc, AgentConnectionError) else "원격 노드 에이전트와 통신하지 못했습니다."
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": detail})
+
     def _perform_delete_account(
         req: DeleteAccountRequest,
         user: dict[str, Any],
@@ -304,6 +351,8 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         rate_limiter.reset(del_key)
 
         with db.conn() as c:
+            node_ids = [r["node_id"] for r in c.execute("SELECT node_id FROM devices WHERE user_id = ?", (user["id"],))]
+        with _peer_lock(*node_ids), db.conn() as c:
             if user["role"] == "admin":
                 other_users = c.execute(
                     "SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
@@ -399,7 +448,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.delete("/api/v1/my-devices/{device_id}")
     def delete_my_device(device_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-        with db.conn() as c:
+        with _peer_lock(_device_node_id(device_id)), db.conn() as c:
             row = c.execute(
                 """
                 SELECT d.*, n.is_local, n.agent_url, n.agent_secret
@@ -443,19 +492,19 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             )
         return result
 
-    def _reconcile_local_node() -> dict[str, int]:
+    def _managed_peers(node_id: str) -> list[dict[str, str]]:
         with db.conn() as c:
             rows = c.execute(
                 """
                 SELECT d.public_key, d.preshared_key, d.assigned_ip, d.device_name, u.username
                 FROM devices d
                 JOIN users u ON u.id = d.user_id
-                JOIN nodes n ON n.id = d.node_id
-                WHERE n.is_local = 1 AND d.enabled = 1 AND u.enabled = 1
+                WHERE d.node_id = ? AND d.enabled = 1 AND u.enabled = 1
                 ORDER BY d.id ASC
-                """
+                """,
+                (node_id,),
             ).fetchall()
-        managed = [
+        return [
             {
                 "public_key": r["public_key"],
                 "preshared_key": r["preshared_key"] or "",
@@ -464,10 +513,32 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
             }
             for r in rows
         ]
-        return wg_driver.reconcile_authoritative_peers(managed)
+
+    def _reconcile_local_node() -> dict[str, int]:
+        with db.conn() as c:
+            node_id = c.execute("SELECT id FROM nodes WHERE is_local = 1").fetchone()["id"]
+        with _peer_lock(node_id):
+            return wg_driver.reconcile_authoritative_peers(_managed_peers(node_id))
+
+    def _reconcile_remote_nodes() -> dict[str, int]:
+        """Resend each remote node its full peer list, so a rebuilt or restarted node recovers."""
+        with db.conn() as c:
+            nodes = c.execute("SELECT * FROM nodes WHERE is_local = 0 AND enabled = 1").fetchall()
+        result = {"remote_synced": 0, "remote_failed": 0}
+        for node in nodes:
+            try:
+                with _peer_lock(node["id"]):
+                    RemoteNodeAgentClient(node["agent_url"], node["agent_secret"]).reconcile(_managed_peers(node["id"]))
+                result["remote_synced"] += 1
+            except Exception as exc:
+                logger.warning("could not resync remote node %s: %s", node["id"], exc)
+                result["remote_failed"] += 1
+        return result
 
     # Purge any legacy raw unmanaged peers on startup so 3004-VPN exclusively manages wg0
     _reconcile_local_node()
+    # Remote nodes can be slow or offline, so they must not delay startup
+    threading.Thread(target=_reconcile_remote_nodes, name="remote-resync", daemon=True).start()
 
     def _allocate_ip_for_node(c: Any, node_row: Any) -> str:
         net = ipaddress.ip_network(node_row["subnet"], strict=False)
@@ -489,7 +560,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
         background_tasks: BackgroundTasks,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> ConnectResponse:
-        with db.conn() as c:
+        with _peer_lock(req.node_id), db.conn() as c:
             node = c.execute("SELECT * FROM nodes WHERE id = ? AND enabled = 1", (req.node_id,)).fetchone()
             if not node:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="선택한 VPN 노드를 찾을 수 없습니다.")
@@ -781,7 +852,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.post("/api/v1/admin/devices/{device_id}/toggle")
     def admin_toggle_device(device_id: int, _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        with db.conn() as c:
+        with _peer_lock(_device_node_id(device_id)), db.conn() as c:
             row = c.execute(
                 """
                 SELECT d.*, u.username, n.is_local, n.agent_url, n.agent_secret
@@ -815,7 +886,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.delete("/api/v1/admin/devices/{device_id}")
     def admin_delete_device(device_id: int, _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-        with db.conn() as c:
+        with _peer_lock(_device_node_id(device_id)), db.conn() as c:
             row = c.execute(
                 """
                 SELECT d.*, n.is_local, n.agent_url, n.agent_secret
@@ -837,7 +908,7 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
 
     @app.post("/api/v1/admin/reconcile")
     def admin_reconcile_peers(_: dict[str, Any] = Depends(require_admin)) -> dict[str, int]:
-        return _reconcile_local_node()
+        return {**_reconcile_local_node(), **_reconcile_remote_nodes()}
 
     @app.post("/api/v1/admin/nodes")
     def admin_add_node(req: CreateNodeRequest, _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
@@ -867,27 +938,6 @@ def create_app(data_dir: Path | None = None, wg_conf_path: Path | None = None) -
                 ),
             )
         return {"id": req.id, "name": req.name, "region": req.region.upper()}
-
-    # ---------------- Secondary Node Agent Endpoints (for Oracle Cloud) ---------------- #
-
-    @app.get("/agent/v1/info", dependencies=[Depends(verify_agent_secret)])
-    def agent_info() -> dict[str, Any]:
-        return {"server_public_key": wg_driver.get_server_public_key(), "stats": wg_driver.get_live_stats()}
-
-    @app.post("/agent/v1/peers/sync", dependencies=[Depends(verify_agent_secret)])
-    def agent_sync_peer(req: AgentSyncPeerRequest) -> dict[str, str]:
-        wg_driver.upsert_peer(
-            req.public_key,
-            req.assigned_ip,
-            label=req.device_label,
-            preshared_key=req.preshared_key,
-        )
-        return {"status": "ok", "server_public_key": wg_driver.get_server_public_key()}
-
-    @app.post("/agent/v1/peers/remove", dependencies=[Depends(verify_agent_secret)])
-    def agent_remove_peer(req: AgentRemovePeerRequest) -> dict[str, str]:
-        wg_driver.remove_peer(req.public_key)
-        return {"status": "ok"}
 
     return app
 

@@ -67,6 +67,37 @@ class InMemoryRateLimiter:
             self._prune(bucket, now, window_sec)
             bucket.append(now)
 
+    def acquire(self, rules: list[tuple[str, int, int]]) -> int | None:
+        """Atomically check every (key, limit, window) rule and count one attempt against each.
+
+        Counting before the slow password check stops parallel requests from slipping past the limit.
+        Returns the seconds to wait when any rule is exhausted, in which case nothing is counted.
+        """
+        now = time.monotonic()
+        with self._lock:
+            waits: list[int] = []
+            for key, limit, window_sec in rules:
+                bucket = self._events.get(key)
+                if not bucket:
+                    continue
+                self._prune(bucket, now, window_sec)
+                if len(bucket) >= limit:
+                    waits.append(max(int(window_sec - (now - bucket[0])) + 1, 1))
+            if waits:
+                return max(waits)
+            for key, _, _ in rules:
+                self._events.setdefault(key, deque()).append(now)
+            return None
+
+    def forgive(self, key: str) -> None:
+        """Take back one counted attempt after it turned out to be legitimate."""
+        with self._lock:
+            bucket = self._events.get(key)
+            if bucket:
+                bucket.pop()
+            if not bucket:
+                self._events.pop(key, None)
+
     def reset(self, key: str) -> None:
         with self._lock:
             self._events.pop(key, None)

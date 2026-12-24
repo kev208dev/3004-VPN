@@ -148,6 +148,7 @@ declare global {
       platform?: string;
       getSettings: () => Promise<PersistedSettings>;
       updateSettings: (patch: Partial<PersistedSettings>) => Promise<PersistedSettings>;
+      isInternalGatewayReady: () => Promise<boolean>;
       getVpnState: () => Promise<TunnelRuntimeState>;
       minimizeWindow: () => Promise<void>;
       toggleMaximizeWindow: () => Promise<void>;

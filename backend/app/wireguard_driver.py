@@ -1,4 +1,4 @@
-"""WireGuard node driver supporting both local wg0 execution and remote Oracle Cloud agents."""
+"""WireGuard driver for the wg interface on this host (control plane or remote node agent)."""
 from __future__ import annotations
 
 import base64
@@ -8,16 +8,30 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
-import httpx
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _serialized(fn: _F) -> _F:
+    """Run peer mutations one at a time so concurrent requests cannot overwrite wg0.conf."""
+
+    @wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
 
 
 class LocalWireGuardDriver:
     """Controls local WireGuard interface exclusively via 3004-VPN managed peers."""
 
     def __init__(self, interface: str = "wg0", wg_conf_path: Path | None = None) -> None:
+        self._lock = threading.RLock()
         self.interface = interface
         self.wg_conf = (
             Path(wg_conf_path)
@@ -63,6 +77,7 @@ class LocalWireGuardDriver:
         text = self.wg_conf.read_text(encoding="utf-8")
         return set(re.findall(r"(?m)^\s*AllowedIPs\s*=\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", text))
 
+    @_serialized
     def upsert_peer(
         self,
         public_key: str,
@@ -128,6 +143,7 @@ class LocalWireGuardDriver:
         os.chmod(tmp, 0o600)
         tmp.replace(self.wg_conf)
 
+    @_serialized
     def remove_peer(self, public_key: str) -> None:
         if not self.mock_mode:
             subprocess.run(
@@ -192,6 +208,7 @@ class LocalWireGuardDriver:
         if res.returncode != 0:
             subprocess.run(add_cmd, check=False, capture_output=True)
 
+    @_serialized
     def reconcile_authoritative_peers(
         self, managed_peers: list[dict[str, str]]
     ) -> dict[str, int]:
@@ -316,56 +333,3 @@ class LocalWireGuardDriver:
                     "tx_bytes": int(tx_str),
                 }
         return stats
-
-
-class RemoteNodeAgentClient:
-    """Communicates with secondary VPN nodes (e.g. Oracle Cloud Free Tier servers)."""
-
-    def __init__(self, agent_url: str, agent_secret: str) -> None:
-        self.base_url = agent_url.rstrip("/")
-        self.headers = {"X-Node-Secret": agent_secret}
-
-    def get_info(self) -> dict[str, Any]:
-        with httpx.Client(timeout=8.0) as client:
-            resp = client.get(f"{self.base_url}/agent/v1/info", headers=self.headers)
-            resp.raise_for_status()
-            return resp.json()
-
-    def sync_peer(
-        self,
-        public_key: str,
-        assigned_ip: str,
-        label: str,
-        old_public_key: str | None = None,
-        preshared_key: str | None = None,
-    ) -> str:
-        with httpx.Client(timeout=8.0) as client:
-            if old_public_key and old_public_key != public_key:
-                client.post(
-                    f"{self.base_url}/agent/v1/peers/remove",
-                    headers=self.headers,
-                    json={"public_key": old_public_key},
-                )
-            payload: dict[str, Any] = {
-                "public_key": public_key,
-                "assigned_ip": assigned_ip,
-                "device_label": label,
-            }
-            if preshared_key:
-                payload["preshared_key"] = preshared_key
-            resp = client.post(
-                f"{self.base_url}/agent/v1/peers/sync",
-                headers=self.headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            return resp.json()["server_public_key"]
-
-    def remove_peer(self, public_key: str) -> None:
-        with httpx.Client(timeout=8.0) as client:
-            resp = client.post(
-                f"{self.base_url}/agent/v1/peers/remove",
-                headers=self.headers,
-                json={"public_key": public_key},
-            )
-            resp.raise_for_status()

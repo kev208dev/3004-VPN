@@ -7,6 +7,7 @@ import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
+from .agent_client import validate_agent_url
 from .auth import PASSWORD_MIN_LENGTH, validate_password_strength
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -185,7 +186,12 @@ class CreateNodeRequest(BaseModel):
     server_ip: str = Field(default="10.78.0.1")
     dns: str = Field(default="1.1.1.1, 8.8.8.8")
     agent_url: str = Field(..., min_length=8, max_length=255)
-    agent_secret: str = Field(..., min_length=8, max_length=255)
+    agent_secret: str = Field(..., min_length=24, max_length=255)
+
+    @field_validator("agent_url")
+    @classmethod
+    def _check_agent_url(cls, v: str) -> str:
+        return validate_agent_url(v)
 
 
 class AgentSyncPeerRequest(BaseModel):
@@ -228,3 +234,7 @@ class AgentRemovePeerRequest(BaseModel):
     @classmethod
     def _check_public_key(cls, v: str) -> str:
         return _validate_wg_public_key(v)
+
+
+class AgentReconcileRequest(BaseModel):
+    peers: list[AgentSyncPeerRequest] = Field(..., max_length=65536)
